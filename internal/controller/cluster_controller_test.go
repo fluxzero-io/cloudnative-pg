@@ -27,6 +27,7 @@ import (
 	cnpgTypes "github.com/cloudnative-pg/machinery/pkg/types"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -780,7 +781,11 @@ var _ = Describe("Updating target primary", func() {
 			cluster := newFakeCNPGCluster(env.client, namespace, func(cluster *apiv1.Cluster) {
 				cluster.Spec.Instances = 2
 				cluster.Spec.StorageConfiguration.ResizeStrategy = apiv1.StorageResizeStrategyOffline
-				cluster.Status.LatestGeneratedNode = 2
+				meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
+					Type:   string(apiv1.ConditionInitialized),
+					Status: metav1.ConditionTrue,
+					Reason: string(apiv1.BootstrapCompleted),
+				})
 				cluster.Status.ReadyInstances = 1
 			})
 
@@ -844,7 +849,11 @@ var _ = Describe("Updating target primary", func() {
 					Size:           "1G",
 					ResizeStrategy: apiv1.StorageResizeStrategyOffline,
 				}
-				cluster.Status.LatestGeneratedNode = 2
+				meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
+					Type:   string(apiv1.ConditionInitialized),
+					Status: metav1.ConditionTrue,
+					Reason: string(apiv1.BootstrapCompleted),
+				})
 				cluster.Status.ReadyInstances = 1
 			})
 
