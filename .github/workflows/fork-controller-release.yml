@@ -191,7 +191,7 @@ jobs:
 
       - name: Sign controller images
         run: |
-          cosign sign --yes \
+          bash .github/sign-images.sh \
             "${IMAGE_BASE}@${DISTROLESS_DIGEST}" \
             "${IMAGE_BASE}@${UBI_DIGEST}"
 

@@ -732,7 +732,8 @@ jobs:
           images=$(echo "${BAKE_METADATA}" |
             jq -r '.[] | (."image.name" | sub(",.*";"" )) + "@" + ."containerimage.digest"'
           )
-          cosign sign --yes --recursive ${images}
+          mapfile -t image_refs <<< "$images"
+          bash .github/sign-images.sh --recursive "${image_refs[@]}"
 
       - name: Prepare images matrix
         if: env.PUSH == 'true'
