@@ -22,6 +22,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -40,6 +41,17 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
+
+// podsChange alters the Pods of a cluster before its status is updated
+type podsChange func(pods []corev1.Pod) []corev1.Pod
+
+// changePrimary applies a change to the primary Pod only
+func changePrimary(change func(pod *corev1.Pod)) podsChange {
+	return func(pods []corev1.Pod) []corev1.Pod {
+		change(&pods[0])
+		return pods
+	}
+}
 
 var _ = Describe("cluster_status unit tests", func() {
 	var env *testingEnvironment
@@ -120,6 +132,94 @@ var _ = Describe("cluster_status unit tests", func() {
 		})
 	})
 
+	DescribeTable("resetUnavailableTargetPrimary with a switchover or a failover in progress",
+		func(ctx SpecContext, pendingFailover, replicaReady bool, changePods podsChange, expectReset bool) {
+			namespace := newFakeNamespace(env.client)
+			cluster := newFakeCNPGCluster(env.client, namespace)
+			pods := generateFakeClusterPods(env.client, cluster, true)
+			for i := range pods {
+				if i != 1 || !replicaReady {
+					pods[i].Status.Conditions = nil
+				}
+			}
+
+			primary, replica := pods[0].Name, pods[1].Name
+			if changePods != nil {
+				pods = changePods(pods)
+			}
+
+			target := replica
+			if pendingFailover {
+				target = apiv1.PendingFailoverMarker
+			}
+			cluster.Status.CurrentPrimary = primary
+			cluster.Status.TargetPrimary = target
+
+			cluster.Status.ReadyInstances = utils.CountReadyPods(utils.FilterActivePods(pods))
+
+			env.clusterReconciler.resetUnavailableTargetPrimary(ctx, cluster,
+				&managedResources{instances: corev1.PodList{Items: pods}})
+
+			if expectReset {
+				target = primary
+			}
+			Expect(cluster.Status.TargetPrimary).To(Equal(target))
+		},
+		Entry("cancels a switchover when no instance is ready", false, false, nil, true),
+		Entry("keeps a switchover when the target is ready", false, true, nil, false),
+		Entry("cancels a pending failover when no instance is ready", true, false, nil, true),
+		Entry("keeps a pending failover when a replica is ready", true, true, nil, false),
+		Entry("cancels a pending failover when the primary is starting", true, false,
+			changePrimary(func(pod *corev1.Pod) { pod.Status.Phase = corev1.PodPending }), true),
+		Entry("keeps a pending failover when the primary is being deleted", true, false,
+			changePrimary(func(pod *corev1.Pod) { pod.DeletionTimestamp = &metav1.Time{Time: time.Now()} }), false),
+		Entry("keeps a pending failover when the primary was evicted", true, false,
+			changePrimary(func(pod *corev1.Pod) { pod.Status.Phase = corev1.PodFailed }), false),
+		Entry("keeps a pending failover when the primary Pod is missing", true, false,
+			func(pods []corev1.Pod) []corev1.Pod { return pods[1:] }, false),
+	)
+
+	// A canceled switchover leaves a marker as current primary, and the old
+	// primary as target. An old primary that can start again stays the target.
+	// One whose Pod is gone gives the target up.
+	DescribeTable("resetUnavailableTargetPrimary with a canceled switchover",
+		func(ctx SpecContext, replicaReady bool, changePods podsChange, expectReset bool) {
+			namespace := newFakeNamespace(env.client)
+			cluster := newFakeCNPGCluster(env.client, namespace)
+			pods := generateFakeClusterPods(env.client, cluster, true)
+			for i := range pods {
+				// pods[0] is the old primary, pods[1] the replica
+				if i != 1 || !replicaReady {
+					pods[i].Status.Conditions = nil
+				}
+			}
+
+			target := pods[0].Name
+			if changePods != nil {
+				pods = changePods(pods)
+			}
+			cluster.Status.CurrentPrimary = apiv1.CanceledSwitchoverMarker
+			cluster.Status.TargetPrimary = target
+			cluster.Status.ReadyInstances = utils.CountReadyPods(utils.FilterActivePods(pods))
+
+			env.clusterReconciler.resetUnavailableTargetPrimary(ctx, cluster,
+				&managedResources{instances: corev1.PodList{Items: pods}})
+
+			if expectReset {
+				target = apiv1.CanceledSwitchoverMarker
+			}
+			Expect(cluster.Status.TargetPrimary).To(Equal(target))
+		},
+		Entry("keeps the old primary when no instance is ready", false, nil, false),
+		Entry("keeps the old primary when a replica is ready", true, nil, false),
+		Entry("gives up an old primary being deleted when a replica is ready", true,
+			changePrimary(func(pod *corev1.Pod) { pod.DeletionTimestamp = &metav1.Time{Time: time.Now()} }), true),
+		Entry("gives up a missing old primary when a replica is ready", true,
+			func(pods []corev1.Pod) []corev1.Pod { return pods[1:] }, true),
+		Entry("gives up a missing old primary when no instance is ready", false,
+			func(pods []corev1.Pod) []corev1.Pod { return pods[1:] }, true),
+	)
+
 	It("makes sure RegisterPhase works correctly", func() {
 		const phaseReason = "testing"
 		ctx := context.Background()
@@ -140,6 +240,27 @@ var _ = Describe("cluster_status unit tests", func() {
 			Expect(remoteCluster.Status.Phase).To(Equal(apiv1.PhaseSwitchover))
 			Expect(remoteCluster.Status.PhaseReason).To(Equal(phaseReason))
 		})
+	})
+
+	It("does not set the Ready condition when an in-place primary restart completes", func() {
+		ctx := context.Background()
+		namespace := newFakeNamespace(env.client)
+		cluster := newFakeCNPGCluster(env.client, namespace, func(cluster *apiv1.Cluster) {
+			cluster.Status.Phase = apiv1.PhaseInplaceDeletePrimaryRestart
+			cluster.Status.ReadyInstances = cluster.Spec.Instances
+			cluster.Status.CurrentPrimary = cluster.Name + "-1"
+		})
+
+		result, err := env.clusterReconciler.handleSwitchover(
+			ctx, cluster, &managedResources{}, postgres.PostgresqlStatusList{})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(result).To(BeNil())
+
+		remoteCluster := &apiv1.Cluster{}
+		err = env.client.Get(ctx, types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}, remoteCluster)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(remoteCluster.Status.Phase).To(Equal(apiv1.PhaseHealthy))
+		Expect(meta.FindStatusCondition(remoteCluster.Status.Conditions, string(apiv1.ConditionClusterReady))).To(BeNil())
 	})
 
 	It("makes sure that getManagedResources works correctly", func() {
