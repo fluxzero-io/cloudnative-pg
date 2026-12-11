@@ -20,8 +20,9 @@
 
 set -euo pipefail
 
-# Keep the release and CI signing policies intact. Only retry temporary
-# transparency log failures, without rebuilding or changing the digest.
+# Keep the release and CI signing policies intact, including recursive CI
+# signatures. Fall back to Sigstore's TUF-provided Rekor v2 configuration
+# only for persistent server errors uploading to the public v1 log.
 flags=()
 if [[ ${1:-} == --recursive ]]; then
     flags+=(--recursive)
@@ -29,17 +30,23 @@ if [[ ${1:-} == --recursive ]]; then
 fi
 (( $# > 0 )) || exit 2
 log=$(mktemp)
-trap 'rm -f "$log"' EXIT
+config=$(mktemp)
+trap 'rm -f "$log" "$config"' EXIT
 for image in "$@"; do
+    args=("${flags[@]}")
     [[ $image =~ @sha256:[a-f0-9]{64}$ ]] || exit 2
-    for delay in 5 10 20 40 60 0; do
-        if cosign sign --yes "${flags[@]}" "$image" 2>&1 | tee "$log"; then
+    for attempt in 1 2 3; do
+        if cosign sign --yes "${args[@]}" "$image" 2>&1 | tee "$log"; then
             break
         fi
-        if (( delay == 0 )) || ! grep -Eq 'https://rekor\.sigstore\.dev/api/v1/log/entries.*status 5[0-9]{2}' "$log"; then
+        if (( attempt == 3 )) || ! grep -Eq 'https://rekor\.sigstore\.dev/api/v1/log/entries.*status 5[0-9]{2}' "$log"; then
             exit 1
         fi
-        echo "Rekor returned a server error. Retrying this image in ${delay}s." >&2
-        sleep "$delay"
+        if (( attempt == 2 )); then
+            echo "Rekor v1 is unavailable. Using Sigstore's Rekor v2 signing configuration." >&2
+            cosign signing-config create --with-default-rekor-v2 --out "$config"
+            args+=(--signing-config "$config")
+        fi
+        sleep 5
     done
 done
