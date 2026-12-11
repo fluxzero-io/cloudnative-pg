@@ -107,6 +107,12 @@ const (
 	// PendingFailoverMarker is used as target primary to signal that a failover is required
 	PendingFailoverMarker = "pending"
 
+	// CanceledSwitchoverMarker is used as current primary when a switchover
+	// is canceled. It names no instance, so the current and the target primary
+	// still differ and the old primary, which is the target again, knows it
+	// must act
+	CanceledSwitchoverMarker = "cancel"
+
 	// PGBouncerPoolerUserName is the name of the role to be used for
 	PGBouncerPoolerUserName = "cnpg_pooler_pgbouncer"
 
@@ -373,7 +379,6 @@ type ClusterSpec struct {
 	// The time in seconds that controls the window of time reserved for the smart shutdown of Postgres to complete.
 	// Make sure you reserve enough time for the operator to request a fast shutdown of Postgres
 	// (that is: `stopDelay` - `smartShutdownTimeout`). Default is 180 seconds.
-	// +kubebuilder:default:=180
 	// +optional
 	SmartShutdownTimeout *int32 `json:"smartShutdownTimeout,omitempty"`
 
@@ -1453,6 +1458,9 @@ const (
 	// DefaultPgCtlTimeoutForPromotion is the default for the pg_ctl timeout when a promotion is performed.
 	// It is greater than one year in seconds, big enough to simulate an infinite timeout
 	DefaultPgCtlTimeoutForPromotion = 40000000
+
+	// DefaultSmartShutdownTimeout is the default time reserved for the smart shutdown of Postgres to complete.
+	DefaultSmartShutdownTimeout = 180
 
 	// DefaultMaxSwitchoverDelay is the default for the pg_ctl timeout in seconds when a primary PostgreSQL instance
 	// is gracefully shutdown during a switchover.
