@@ -71,6 +71,19 @@ var _ = Describe("PostgreSQL cluster type", func() {
 	})
 })
 
+var _ = Describe("Smart shutdown timeout", func() {
+	It("defaults to 0 when unset", func() {
+		cluster := Cluster{}
+		Expect(cluster.GetSmartShutdownTimeout()).To(BeZero())
+	})
+
+	It("returns the configured value", func() {
+		timeout := int32(30)
+		cluster := Cluster{Spec: ClusterSpec{SmartShutdownTimeout: &timeout}}
+		Expect(cluster.GetSmartShutdownTimeout()).To(Equal(int32(30)))
+	})
+})
+
 var _ = Describe("PostgreSQL services name", func() {
 	postgresql := Cluster{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2037,5 +2050,26 @@ var _ = Describe("IsInitialized", func() {
 			},
 		}
 		Expect(cluster.IsInitialized()).To(BeFalse())
+	})
+})
+
+var _ = Describe("FailureDomainKeys", func() {
+	It("returns nil when no failure domain keys are configured", func() {
+		sync := &SynchronousReplicaConfiguration{}
+		Expect(sync.FailureDomainKeys()).To(BeNil())
+	})
+
+	It("returns the pod failure domain keys when only they are set", func() {
+		sync := &SynchronousReplicaConfiguration{
+			PodFailureDomainKeys: []string{"topology.kubernetes.io/zone"},
+		}
+		Expect(sync.FailureDomainKeys()).To(Equal([]string{"topology.kubernetes.io/zone"}))
+	})
+
+	It("returns the node failure domain keys when only they are set", func() {
+		sync := &SynchronousReplicaConfiguration{
+			NodeFailureDomainKeys: []string{"topology.kubernetes.io/zone"},
+		}
+		Expect(sync.FailureDomainKeys()).To(Equal([]string{"topology.kubernetes.io/zone"}))
 	})
 })

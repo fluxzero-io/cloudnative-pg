@@ -132,9 +132,6 @@ var _ = Describe("Upgrade (plugin-barman-cloud)", Label(tests.LabelUpgrade, test
 		if config.Current().SkipUpgradeSuite {
 			Skip("Skipping upgrade test because skipUpgradeSuite is set in the e2e configuration")
 		}
-		if IsOpenshift() {
-			Skip("This test case is not applicable on OpenShift clusters")
-		}
 	})
 
 	BeforeEach(func() {
@@ -316,7 +313,7 @@ var _ = Describe("Upgrade (plugin-barman-cloud)", Label(tests.LabelUpgrade, test
 			return err
 		}
 		for _, pod := range pods.Items {
-			status, err := proxy.RetrievePgStatusFromInstance(env.Ctx, env.Interface, pod, true)
+			status, err := proxy.RetrievePgStatusFromInstance(env.Ctx, env.Interface, pod)
 			if err != nil {
 				continue
 			}

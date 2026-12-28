@@ -168,6 +168,10 @@ func (r *InstanceReconciler) Reconcile(
 
 	r.instance.SetCluster(cluster)
 
+	// Before the early returns for a fenced or down instance: a replica whose
+	// PostgreSQL is down or fenced must still stop renewing the lease it holds.
+	r.yieldPrimaryLeaseIfNotTarget(ctx, cluster)
+
 	// Takes care of the `.check-empty-wal-archive` file
 	if err := r.reconcileCheckWalArchiveFile(cluster); err != nil {
 		return reconcile.Result{}, err
@@ -990,26 +994,7 @@ func (r *InstanceReconciler) reconcileMetricsExporterAuthUser(
 	if !ok {
 		return nil
 	}
-	return setupMetricsExporterRole(ctx, db)
-}
-
-// setupMetricsExporterRole opens a transaction and delegates to the shared
-// helper that creates or repairs the cnpg_metrics_exporter role.
-func setupMetricsExporterRole(ctx context.Context, db *sql.DB) error {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		// This is a no-op when the transaction is committed
-		_ = tx.Rollback()
-	}()
-
-	if err := postgresManagement.SetupMetricsExporterRole(ctx, tx); err != nil {
-		return err
-	}
-
-	return tx.Commit()
+	return postgresManagement.EnsureMetricsExporterRole(ctx, db)
 }
 
 // reconcileClusterRoleWithoutDB updates this instance's configuration files
@@ -1317,6 +1302,33 @@ func (r *InstanceReconciler) acquirePrimaryLease(ctx context.Context, cluster *a
 	return r.primaryLeaseAcquirer.Acquire(acquireCtx, leaseConfig)
 }
 
+// yieldPrimaryLeaseIfNotTarget makes a replica stop renewing the primary
+// lease when it is not the target primary, or the cluster is a replica
+// cluster. A target that was replaced before it promoted must behave like a
+// replica that was never the target, or its renewals would keep the new
+// target from ever taking the lease. A primary that is no longer the target
+// (a switchover) keeps renewing until Release at exit. promotionRequested
+// covers a promotion that failed while PostgreSQL may still complete it:
+// standby.signal alone cannot be trusted then.
+func (r *InstanceReconciler) yieldPrimaryLeaseIfNotTarget(ctx context.Context, cluster *apiv1.Cluster) {
+	if cluster.Status.TargetPrimary == r.instance.GetPodName() && !cluster.IsReplica() {
+		return
+	}
+
+	isPrimary, err := r.instance.IsPrimary()
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Cannot tell if this instance is a primary, not yielding the primary lease")
+		return
+	}
+
+	// Yield only a replica that never tried to promote: it is in recovery and
+	// no pg_ctl promote was issued by this process. A promotion that failed may
+	// still complete in PostgreSQL, so in that case the lease is kept.
+	if !isPrimary && !r.promotionRequested {
+		r.primaryLeaseAcquirer.Yield(ctx)
+	}
+}
+
 // Reconciler primary logic. DB needed.
 func (r *InstanceReconciler) reconcilePrimary(ctx context.Context, cluster *apiv1.Cluster) (reconcile.Result, error) {
 	contextLogger := log.FromContext(ctx)
@@ -1354,9 +1366,8 @@ func (r *InstanceReconciler) reconcilePrimary(ctx context.Context, cluster *apiv
 			return reconcile.Result{}, err
 		}
 
-		cluster.LogTimestampsWithMessage(ctx, "Setting myself as primary")
-		if err := r.handlePromotion(ctx, cluster); err != nil {
-			return reconcile.Result{}, err
+		if result, err := r.promoteAfterGate(ctx, cluster); err != nil || !result.IsZero() {
+			return result, err
 		}
 	}
 
@@ -1401,6 +1412,9 @@ func (r *InstanceReconciler) reconcilePrimary(ctx context.Context, cluster *apiv
 	return reconcile.Result{}, nil
 }
 
+// handlePromotion promotes this instance. The caller must have acquired the
+// primary lease first (reconcilePrimary does, via acquirePrimaryLease): the
+// lease is what gates pg_ctl promote, and promotionRequested relies on it.
 func (r *InstanceReconciler) handlePromotion(ctx context.Context, cluster *apiv1.Cluster) error {
 	contextLogger := log.FromContext(ctx)
 	contextLogger.Info("I'm the target primary, wait for the wal_receiver to be terminated")
@@ -1408,8 +1422,11 @@ func (r *InstanceReconciler) handlePromotion(ctx context.Context, cluster *apiv1
 	if r.instance.GetPodName() != cluster.Status.CurrentPrimary {
 		// if the cluster is not replicating it means it's doing a failover and
 		// we have to wait for wal receivers to be down
-		err := r.waitForWalReceiverDown(ctx)
-		if err != nil {
+		waitWalReceiverDown := r.waitWalReceiverDown
+		if waitWalReceiverDown == nil {
+			waitWalReceiverDown = r.waitForWalReceiverDown
+		}
+		if err := waitWalReceiverDown(ctx); err != nil {
 			return err
 		}
 	}
@@ -1428,9 +1445,20 @@ func (r *InstanceReconciler) handlePromotion(ctx context.Context, cluster *apiv1
 	}
 
 	contextLogger.Info("I'm the target primary, applying WALs and promoting my instance")
+
+	if err := r.primaryLeaseAcquirer.MarkPromoting(ctx); err != nil {
+		return fmt.Errorf("marking the promotion on the primary lease: %w", err)
+	}
+
 	// I must promote my instance here
-	err = r.instance.PromoteAndWait(ctx)
-	if err != nil {
+	r.promotionRequested = true
+
+	// PromoteAndWait is replaced by a stub in the unit tests
+	promote := r.promoteInstance
+	if promote == nil {
+		promote = r.instance.PromoteAndWait
+	}
+	if err := promote(ctx); err != nil {
 		return fmt.Errorf("error promoting instance: %w", err)
 	}
 	return nil
@@ -1619,8 +1647,12 @@ func (r *InstanceReconciler) shouldRequeueForMissingTopology(
 ) shoudRequeue {
 	contextLogger := log.FromContext(ctx)
 
+	//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 	syncReplicaConstraint := cluster.Spec.PostgresConfiguration.SyncReplicaElectionConstraint
-	if !syncReplicaConstraint.Enabled {
+	sync := cluster.Spec.PostgresConfiguration.Synchronous
+	failureDomainsConfigured := syncReplicaConstraint.Enabled ||
+		(sync != nil && len(sync.FailureDomainKeys()) > 0)
+	if !failureDomainsConfigured {
 		return false
 	}
 	if primary, _ := r.instance.IsPrimary(); !primary {
@@ -1629,7 +1661,7 @@ func (r *InstanceReconciler) shouldRequeueForMissingTopology(
 
 	topologyStatus := cluster.Status.Topology
 	if !topologyStatus.SuccessfullyExtracted || len(topologyStatus.Instances) != cluster.Spec.Instances {
-		contextLogger.Info("missing topology information while syncReplicaElectionConstraint are enabled, " +
+		contextLogger.Info("missing topology information while failure domain constraints are enabled, " +
 			"will requeue to calculate correctly the synchronous names")
 		return true
 	}

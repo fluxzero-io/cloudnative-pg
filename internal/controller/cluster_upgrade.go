@@ -79,6 +79,16 @@ func (r *ClusterReconciler) rolloutRequiredInstances(
 			continue
 		}
 
+		// A resized pod takes no rollout slot. A rejected resize is tried
+		// again at every pass until the pod is rolled out.
+		resized, err := r.resizeInstanceInPlace(ctx, cluster, postgresqlStatus.Pod, podRollout.resizedPod)
+		if err != nil {
+			return false, err
+		}
+		if resized {
+			continue
+		}
+
 		managerResult := r.rolloutManager.CoordinateRollout(client.ObjectKeyFromObject(cluster), postgresqlStatus.Pod.Name)
 		if !managerResult.RolloutAllowed {
 			r.Recorder.Eventf(
@@ -123,6 +133,12 @@ func (r *ClusterReconciler) rolloutRequiredInstances(
 	// it should be restarted by the instance manager itself
 	if primaryPostgresqlStatus.PendingRestartForDecrease {
 		return false, nil
+	}
+
+	// Nothing restarts, so a resized primary needs no switchover.
+	resized, err := r.resizeInstanceInPlace(ctx, cluster, primaryPostgresqlStatus.Pod, podRollout.resizedPod)
+	if resized || err != nil {
+		return false, err
 	}
 
 	// If the primary update strategy is supervised, we should not consume a rollout slot.
@@ -307,6 +323,11 @@ type rollout struct {
 	needsToChangeOperatorImage bool
 	needsToChangeOperandImage  bool
 
+	// resizedPod is set when the rollout can be avoided by resizing the pod
+	// in place. It is the pod with the new container resources, and with
+	// the pod spec annotation recording them. Ignoring it recreates the pod.
+	resizedPod *corev1.Pod
+
 	reason string
 }
 
@@ -423,7 +444,11 @@ func isPodNeedingRollout(
 				if podRollout.reason == "" {
 					podRollout.reason = message
 				}
-				contextLogger.Info("Pod rollout required", "podName", pod.Name, "reason", podRollout.reason)
+				if podRollout.resizedPod != nil {
+					contextLogger.Info("Pod in-place resize required", "podName", pod.Name, "reason", podRollout.reason)
+				} else {
+					contextLogger.Info("Pod rollout required", "podName", pod.Name, "reason", podRollout.reason)
+				}
 				return podRollout
 			}
 		}
@@ -701,8 +726,8 @@ func checkPodEnvironmentIsOutdated(_ context.Context, pod *corev1.Pod, cluster *
 }
 
 // newInstanceForRunningPod evaluates the instance specification that the given
-// running Pod should currently match. It derives the node serial and status
-// scheme from the Pod, then calls specs.NewInstance, which runs the plugins'
+// running Pod should currently match. It derives the node serial from the Pod,
+// then calls specs.NewInstance, which runs the plugins'
 // OperationVerbEvaluate lifecycle hook so the returned spec already includes any
 // sidecars they inject.
 func newInstanceForRunningPod(
@@ -715,8 +740,7 @@ func newInstanceForRunningPod(
 		return nil, fmt.Errorf("while getting the pod serial value: %w", err)
 	}
 
-	tlsEnabled := remote.GetStatusSchemeFromPod(pod).IsHTTPS()
-	targetPod, err := specs.NewInstance(ctx, *cluster, serial, tlsEnabled)
+	targetPod, err := specs.NewInstance(ctx, *cluster, serial)
 	if err != nil {
 		return nil, fmt.Errorf("while creating a new instance pod: %w", err)
 	}
@@ -761,12 +785,35 @@ func checkPodSpecIsOutdated(
 		}, nil
 	}
 
+	inPlace := cluster.Spec.ResourcesUpdateStrategy == apiv1.ResourcesUpdateStrategyInPlace
 	match, diff := specs.ComparePodSpecs(storedPodSpec, targetPod.Spec)
 	if !match {
-		return rollout{
+		podRollout := rollout{
 			required: true,
 			reason:   "original and target PodSpec differ in " + diff,
-		}, nil
+		}
+		if inPlace {
+			var blocker string
+			if podRollout.resizedPod, blocker = specs.ResizePod(pod, &storedPodSpec, &targetPod.Spec); blocker != "" {
+				podRollout.reason += ", not resizable in place: " + blocker
+			}
+		}
+		return podRollout, nil
+	}
+
+	// The node can never satisfy an infeasible resize. A new pod lets the
+	// scheduler choose another node. Since Kubernetes 1.36 the API server
+	// rejects such a resize instead.
+	if inPlace {
+		for _, condition := range pod.Status.Conditions {
+			if condition.Type == corev1.PodResizePending && condition.Status == corev1.ConditionTrue &&
+				condition.Reason == corev1.PodReasonInfeasible {
+				return rollout{
+					required: true,
+					reason:   "the in-place resize is infeasible on the node: " + condition.Message,
+				}, nil
+			}
+		}
 	}
 
 	return rollout{}, nil

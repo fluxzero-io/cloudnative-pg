@@ -20,7 +20,7 @@
     'licenses/**',
   ],
   postUpdateOptions: [
-    'gomodTidy',
+    'gomodTidyAll',
   ],
   semanticCommits: 'enabled',
   labels: [
@@ -104,6 +104,18 @@
         'rustfsImage = "(?<depName>.+?):(?<currentValue>.*?)"',
         'awsCliImage = "(?<depName>.+?):(?<currentValue>.*?)"',
         'busyboxImage = "(?<depName>.+?):(?<currentValue>.*?)"',
+      ],
+      datasourceTemplate: 'docker',
+      versioningTemplate: 'semver',
+    },
+    {
+      customType: 'regex',
+      managerFilePatterns: [
+        '/^tests\\/utils\\/opentelemetry\\/collector\\.go$/',
+      ],
+      matchStrings: [
+        'collectorImage = "(?<depName>.+?):(?<currentValue>.*?)(@(?<currentDigest>sha256:[a-f0-9]+))?"',
+        'busyboxImage = "(?<depName>.+?):(?<currentValue>.*?)(@(?<currentDigest>sha256:[a-f0-9]+))?"',
       ],
       datasourceTemplate: 'docker',
       versioningTemplate: 'semver',

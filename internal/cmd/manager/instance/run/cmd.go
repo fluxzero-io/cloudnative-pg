@@ -88,7 +88,6 @@ func NewCmd() *cobra.Command {
 	var clusterName string
 	var namespace string
 	var pprofHTTPServer bool
-	var statusPortTLS bool
 	var metricsPortTLS bool
 
 	cmd := &cobra.Command{
@@ -113,7 +112,6 @@ func NewCmd() *cobra.Command {
 				WithNamespace(namespace)
 
 			instance.PgData = pgData
-			instance.StatusPortTLS = statusPortTLS
 			instance.MetricsPortTLS = metricsPortTLS
 
 			// Since version 0.19.0 of controller-runtime, it is not allowed to create multiple controllers with the
@@ -127,15 +125,18 @@ func NewCmd() *cobra.Command {
 			})
 
 			if errors.Is(err, postgres.ErrNoFreeWALSpace) {
+				management.ShutdownLogExport()
 				os.Exit(apiv1.MissingWALDiskSpaceExitCode)
 			}
 			if errors.Is(err, errWALArchivePluginNotAvailable) {
+				management.ShutdownLogExport()
 				os.Exit(apiv1.MissingWALArchivePlugin)
 			}
 
 			return err
 		},
 		PostRunE: func(cmd *cobra.Command, _ []string) error {
+			management.ShutdownLogExport()
 			if err := istio.TryInvokeQuitEndpoint(cmd.Context()); err != nil {
 				return err
 			}
@@ -157,10 +158,16 @@ func NewCmd() *cobra.Command {
 		false,
 		"If true it will start a pprof debug http server on localhost:6060. Defaults to false.",
 	)
-	cmd.Flags().BoolVar(&statusPortTLS, "status-port-tls", false,
-		"Enable TLS for communicating with the operator")
 	cmd.Flags().BoolVar(&metricsPortTLS, "metrics-port-tls", false,
 		"Enable TLS for metrics scraping")
+
+	// The status port always uses TLS and this flag is ignored. Keep it
+	// registered as a safety net: an in-place upgrade re-execs this binary with
+	// the argv of the Pod, and rejecting a flag the Pod still carries would
+	// crash-loop the instance manager. Accepting it costs nothing.
+	cmd.Flags().Bool("status-port-tls", false, "Ignored: the status port always uses TLS")
+	_ = cmd.Flags().MarkHidden("status-port-tls")
+
 	return cmd
 }
 
@@ -277,6 +284,7 @@ func runSubCommand( //nolint: gocyclo,gocognit
 		availablePluginNames,
 		leaseRunnable,
 		webhookv1.NewClusterAdmissionGuard(),
+		mgr.GetEventRecorderFor("instance-manager"), //nolint:staticcheck
 	)
 	err = ctrl.NewControllerManagedBy(mgr).
 		For(&apiv1.Cluster{}).
@@ -363,6 +371,7 @@ func runSubCommand( //nolint: gocyclo,gocognit
 	}
 
 	postgresLifecycleManager := lifecycle.NewPostgres(ctx, instance, postgresStartConditions)
+	leaseRunnable.SetMonitorContext(postgresLifecycleManager.GetGlobalContext())
 	if err = mgr.Add(postgresLifecycleManager); err != nil {
 		contextLogger.Error(err, "unable to create instance runnable")
 		return err
@@ -407,7 +416,8 @@ func runSubCommand( //nolint: gocyclo,gocognit
 		}
 	}()
 
-	remoteSrv, err := webserver.NewRemoteWebServer(instance, onlineUpgradeCancelFunc, exitedConditions)
+	remoteSrv, err := webserver.NewRemoteWebServer(
+		instance, onlineUpgradeCancelFunc, exitedConditions, leaseRunnable.Watchdog())
 	if err != nil {
 		contextLogger.Error(err, "unable to create remote webserver runnable")
 		return err
@@ -456,7 +466,17 @@ func runSubCommand( //nolint: gocyclo,gocognit
 	}
 
 	contextLogger.Info("starting controller-runtime manager")
-	if err := mgr.Start(onlineUpgradeCtx); err != nil {
+	err = mgr.Start(onlineUpgradeCtx)
+
+	// Release the primary lease as soon as the manager stops, also on error, so
+	// that nothing avoidable, like the WAL space probe below, delays the final
+	// position. The deferred Release retries if this one failed and covers the
+	// early returns.
+	if releaseErr := leaseRunnable.Release(context.Background()); releaseErr != nil {
+		contextLogger.Error(releaseErr, "failed to release primary lease")
+	}
+
+	if err != nil {
 		contextLogger.Error(err, "unable to run controller-runtime manager")
 		if errors.Is(err, postgres.ErrNoFreeWALSpace) {
 			return makeUnretryableError(postgres.ErrNoFreeWALSpace)

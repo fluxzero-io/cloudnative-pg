@@ -1,5 +1,6 @@
 ABI
 AES
+allowPublicConnectToPostgres
 API's
 APIGroup
 APIs
@@ -13,14 +14,17 @@ AdditionalPodAntiAffinity
 AdzerKI
 AffinityConfiguration
 AllNamespaces
+AllowRepeat
 Anand
 AntiAffinity
 AppArmor
 AppArmorProfile
+AppliedExpiration
 ArgoCD
 Armando
 AuthQuery
 AuthQuerySecret
+AutomountServiceAccountToken
 Autoscaler
 AvailableArchitecture
 AvailableArchitectures
@@ -28,6 +32,7 @@ AzureCredentials
 AzurePVCUpdateEnabled
 Azurite
 BDR
+BRGOVIND
 BUSL
 BackupCapabilities
 BackupConfiguration
@@ -127,9 +132,11 @@ CustomResourceDefinition
 CustomResourceDefinitions
 Customizations
 DBA
+DBAs
 DBaaS
 DISA
 DNS
+DaemonSet
 DataBackupConfiguration
 DataBase
 DataDurabilityLevel
@@ -138,6 +145,8 @@ DataDurabilityLevelRequired
 DataSource
 DatabaseObjectSpec
 DatabaseObjectStatus
+DatabasePermissionStatus
+DatabasePermissionsSpec
 DatabaseReclaimDelete
 DatabaseReclaimPolicy
 DatabaseReclaimRetain
@@ -155,11 +164,14 @@ DatabaseStatus
 DefaultAzureCredential
 DemotionToken
 DeploymentStrategy
+DetectedAt
 DevOps
 DevSecOps
 DigitalOcean
 DisablePassword
 DisabledDefaultServices
+DivergedInstanceStatus
+DivergedInstances
 DoD
 DoS
 DockerHub
@@ -198,9 +210,11 @@ FQDN
 FQDNs
 FailoverQuorum
 FailoverQuorumStatus
+FailureDomainKeys
 Fei
 Filesystem
 Fluentd
+ForkLSN
 Francesco
 GC
 GCE
@@ -217,6 +231,7 @@ GabriFedi
 Gabriele
 GaugeVec
 GellertBabel
+GeneratedPasswordState
 GeoSpatial
 Gi
 GitOps
@@ -236,6 +251,7 @@ Homebrew
 HoniSanders
 Huß
 IAM
+immediateShutdownTimeout
 INPLACE
 IOPS
 IPs
@@ -258,15 +274,18 @@ InstanceID
 InstanceReportedState
 IsolationCheckConfiguration
 Isovalent
+IssuedAt
 Istio
 Istio's
 JSON
 Jamstah
 JefeDavis
 Joda
+KEP
 KV
 Karpenter
 KinD
+Klio
 Krew
 KubeCon
 Kubegres
@@ -319,6 +338,7 @@ MonolithSnapshotType
 MultiNamespace
 NFS
 NGINX
+NIST
 NOBYPASSRLS
 NOCREATEDB
 NOCREATEROLE
@@ -327,7 +347,9 @@ Namespaces
 Nenciarini
 NetworkPolicies
 NetworkPolicy
+NoUpper
 NodeAffinity
+NodeFailureDomainKeys
 NodeMaintenanceWindow
 NodeSelector
 NodesUsed
@@ -337,6 +359,7 @@ OLAP
 OLTP
 OOM
 OSPS
+OTLP
 OU
 ObjectMeta
 OnlineConfiguration
@@ -347,6 +370,7 @@ OpenID
 OpenSSF
 OpenSSL
 OpenShift
+OpenTelemetry
 Openshift
 OperatorCapabilities
 OperatorCertificateFingerprint
@@ -367,11 +391,20 @@ PODNAME
 PPROF
 PSA
 PV
+PVCUID
 PVCs
 PascalBourdier
+PasswordConfiguration
+PasswordCriteria
+PasswordMode
+PasswordModeExternal
+PasswordModeGenerate
+PasswordModeSecret
+PasswordModeSetNull
 PasswordState
 PasswordStatus
 Patroni
+PendingRevocation
 Percona
 PersistentVolumeClaim
 PersistentVolumeClaimSpec
@@ -388,6 +421,7 @@ PodAntiAffinity
 PodAntiAffinityType
 PodDisruptionBudget
 PodDisruptionBudgets
+PodFailureDomainKeys
 PodMonitor
 PodName
 PodSecurityContext
@@ -423,6 +457,7 @@ Postgres
 PostgresCapabilities
 PostgresConfiguration
 PrimaryLeaseConfiguration
+PrimaryTimeLineID
 PrimaryUpdateMethod
 PrimaryUpdateMethodRestart
 PrimaryUpdateMethodSwitchover
@@ -457,6 +492,7 @@ QuickStart
 RBAC
 RCE
 README
+resourcesUpdateStrategy
 RHSA
 RLS
 RPO
@@ -465,6 +501,8 @@ RUNTIME
 ReadWriteOnce
 RedHat
 RelabelConfig
+RenewBefore
+ReplayLSN
 ReplicaClusterConfiguration
 ReplicaSet
 ReplicationSlotsConfiguration
@@ -473,6 +511,9 @@ ReplicationTLSSecret
 ResizingPVC
 ResourceRequirements
 ResourceVersion
+ResourcesUpdateStrategy
+ResourcesUpdateStrategyInPlace
+ResourcesUpdateStrategyRecreate
 RestoreJobHook
 RestoreJobHookCapabilities
 RetentionPolicy
@@ -510,6 +551,7 @@ ScheduledBackupList
 ScheduledBackupSpec
 ScheduledBackupStatus
 ScheduledBackups
+SchemaPermissionsSpec
 SchemaSpec
 Scorsolini
 Seccomp
@@ -528,6 +570,7 @@ ServerSpec
 ServerTLSSecret
 ServiceAccount
 ServiceAccountTemplate
+ServiceAccounts
 ServiceMonitor
 ServiceSelectorType
 ServiceSelectorTypeR
@@ -565,8 +608,10 @@ SubscriptionStatus
 SuccessfullyExtracted
 SuperUserSecret
 SwitchReplicaClusterStatus
+SymbolCharacters
 Symlinked
 SyncReplicaElectionConstraints
+SyncReplicationTopologySatisfied
 SynchronizeReplicas
 SynchronizeReplicasConfiguration
 SynchronousReplicaConfiguration
@@ -582,6 +627,7 @@ TTY
 TablespaceClassName
 TablespaceConfiguration
 TablespaceMapFile
+TablespaceMappingEntry
 TablespaceName
 TablespaceState
 TablespaceStatus
@@ -686,6 +732,7 @@ authQuerySecret
 authn
 authz
 autocompletion
+automounted
 autoscaler
 autoscalers
 autovacuum
@@ -804,6 +851,7 @@ clusterspec
 clusterstatus
 cmd
 cn
+cncf
 cnp
 cnpg
 codebase
@@ -874,6 +922,8 @@ databaseReclaimPolicy
 databaseRoleReclaimPolicy
 databaseobjectspec
 databaseobjectstatus
+databasepermissionsspec
+databasepermissionstatus
 databasereclaimpolicy
 databaserole
 databaserolelist
@@ -890,6 +940,7 @@ datallowconn
 datasource
 datistemplate
 datname
+dba
 dbe
 dbname
 ddf
@@ -916,6 +967,7 @@ displayName
 distro
 distroless
 distros
+divergedinstancestatus
 dl
 dn
 dns
@@ -1002,6 +1054,7 @@ gce
 gcp
 gcs
 gcsCredentials
+generatedpasswordstate
 geocoder
 ghcr
 github
@@ -1057,6 +1110,7 @@ img
 immediateCheckpoint
 impactful
 importsource
+inPlace
 inProgress
 inRoles
 indistinctively
@@ -1225,6 +1279,7 @@ networkpolicy
 nextScheduleTime
 nginx
 nodeAffinity
+nodeFailureDomainKeys
 nodeLabelsAntiAffinity
 nodeMaintenanceWindow
 nodeSelector
@@ -1254,6 +1309,7 @@ onlineUpdateEnabled
 onlineconfiguration
 openldap
 openshift
+opentelemetry
 operability
 operativity
 operatorCapabilities
@@ -1272,6 +1328,9 @@ passwd
 passwordSecret
 passwordState
 passwordStatus
+passwordconfiguration
+passwordcriteria
+passwordmode
 passwordstate
 pc
 pchovelon
@@ -1325,6 +1384,7 @@ podAntiAffinity
 podAntiAffinityType
 podCount
 podDisruptionBudgets
+podFailureDomainKeys
 podMetricsEndpoints
 podMonitorMetricRelabelings
 podMonitorRelabelings
@@ -1356,6 +1416,7 @@ poolersecrets
 poolerspec
 poolerstatus
 poolertype
+portforward
 pos
 posix
 postImportApplicationSQL
@@ -1443,6 +1504,7 @@ rehydrated
 rehydration
 relabelings
 relatime
+renewBefore
 replicaclusterconfiguration
 replicationSecretVersion
 replicationSlots
@@ -1463,6 +1525,7 @@ resizingPVC
 resourceRequirements
 resourceVersion
 resourcerequirements
+resourcesupdatestrategy
 restoreAdditionalCommandArgs
 restoreJobHookCapabilities
 resync
@@ -1498,6 +1561,7 @@ scheduledbackupspec
 scheduledbackupstatus
 schedulerName
 schemaOnly
+schemapermissionsspec
 schemas
 schemaspec
 sdk
@@ -1535,6 +1599,8 @@ serviceselectortype
 servicetemplatespec
 serviceupdatestrategy
 sessionToken
+setNull
+setnull
 sha
 sharifmshaker
 sharma
@@ -1599,7 +1665,9 @@ strflocaltime
 subcommand
 subcommands
 subdirectory
+subprocesses
 subresource
+subresources
 subscriptionReclaimPolicy
 subscriptionreclaimpolicy
 subscriptionspec
@@ -1624,6 +1692,7 @@ synchronizereplicasconfiguration
 synchronousreplicaconfiguration
 synchronousreplicaconfigurationmethod
 syncreplicaelectionconstraints
+syncreplicas
 sys
 syslog
 systemID
@@ -1639,6 +1708,7 @@ tablespaceName
 tablespaceStatus
 tablespaceStorage
 tablespaceconfiguration
+tablespacemappingentry
 tablespaces
 tablespacesStatus
 tablespacestate

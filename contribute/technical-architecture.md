@@ -10,9 +10,10 @@
 This document describes the design architecture of CloudNativePG, providing the
 technical foundation for contributors and auditors to understand how the
 operator ensures high availability and security for PostgreSQL workloads.
-It focuses on core lifecycle and reconciliation; topics such as WAL archiving,
-backup/restore pipelines, the plugin system, and webhook admission controllers
-are outside its current scope.
+It focuses on core lifecycle and reconciliation, including the declarative
+management of objects that live inside PostgreSQL; topics such as WAL
+archiving, backup/restore pipelines, the plugin system, and webhook admission
+controllers are outside its current scope.
 
 ## Design Philosophy
 
@@ -131,16 +132,25 @@ durability: commits wait for `number` standbys even while some are down) or
 The Instance Manager is a Go binary that acts as the entry point for the
 container. Its responsibilities include:
 
-- **Postgres Lifecycle:** Initializing the cluster (`initdb`), starting the
-  database, and managing clean shutdowns.
+- **Postgres Lifecycle:** Starting the database with the configuration it
+  generates from the `Cluster`, restarting it when that configuration requires
+  it, and managing clean shutdowns. The data directory is prepared beforehand
+  by the same binary, in an init container (see
+  [Bootstrap Phase](#1-bootstrap-phase-init-containers)).
 - **Self-Healing:** Participating in failover by executing `pg_ctl promote`
   when the Operator sets its Pod as `status.targetPrimary`, once it holds the
   primary `Lease`, and then recording itself as `status.currentPrimary`.
 - **Status Reporting:** Serving the instance status (role, timeline, LSNs,
   replication state) at `/pg/status` on its HTTPS port, which the Operator
   polls on every instance; the `Cluster` status does not carry the LSNs.
-- **Primary Lease:** Renewing the `Lease` while primary, and releasing it on a
-  clean shutdown.
+- **Primary Lease:** Renewing the `Lease` while primary, and stopping
+  PostgreSQL when it cannot renew it and has also lost contact with at least
+  one other instance, or a reachable instance names another target primary
+  (see [Primary Isolation](../docs/src/instance_manager.md#primary-isolation)).
+- **Declarative Object Reconciliation:** Running its own `controller-runtime`
+  manager to apply the CRDs that describe objects *inside* PostgreSQL, as
+  described in
+  [Declarative Objects Inside PostgreSQL](#declarative-objects-inside-postgresql).
 
 ## Intelligent Probes
 
@@ -152,12 +162,13 @@ documentation):
   alive but still rejecting connections as started, so that crash recovery or
   WAL replay does not get the container restarted. It also succeeds while
   `pg_rewind` runs or the Instance Manager is restarting or fencing PostgreSQL.
-  Bootstrap (`initdb`, restore, cloning) is not covered: it completes in a Job
-  before this container starts.
-- **Liveness Probe:** On primary instances, performs an isolation check: if both
-  the API server and peer instances are unreachable (as determined by the
-  configurable `IsolationCheck` settings), the probe fails, causing Kubelet to
-  restart the Pod. Replicas always pass the liveness check.
+  Bootstrap (`initdb`, restore, cloning) is not covered: it completes in an
+  init container before this container starts.
+- **Liveness Probe:** Fails when the primary lease loop stops attempting lock
+  operations, or when PostgreSQL ignores an immediate shutdown for longer than
+  `.spec.immediateShutdownTimeout`. The lease check only applies once the
+  instance has held the lease. Primary isolation fencing lives in the
+  primary lease (`internal/cmd/manager/instance/run/lease`), not here.
 - **Readiness Probe:** Uses `pg_isready` by default, on the primary and on the
   replicas alike, so a lagging replica stays ready. The `streaming` strategy
   (`.spec.probes.readiness.type`) also requires a streaming replica to be
@@ -167,9 +178,7 @@ documentation):
 
 The Instance Manager listens on three ports. The status server uses TLS 1.3
 with the cluster's server certificate, and accepts but does not require a
-client certificate, so that the kubelet can reach the probes. Instances
-created without TLS on the status port by older operator versions keep serving
-HTTP until they are recreated:
+client certificate, so that the kubelet can reach the probes:
 
 | Port | Endpoints | Callers | Authentication |
 | --- | --- | --- | --- |
@@ -185,19 +194,28 @@ HTTP until they are recreated:
 When a `Cluster` is created, the Operator generates several native objects to
 manage the identity, security, and connectivity of the instances.
 
-### 1. Bootstrap Phase: Initialization and Join Jobs
+### 1. Bootstrap Phase: Init Containers
 
-Before long-running Pods start, CloudNativePG uses temporary **Jobs** to
-prepare the storage:
+Each instance is bootstrapped on its own Pod, with no separate Job. Every
+instance Pod starts with the `bootstrap-controller` init container, which
+copies the Instance Manager binary from the operator image into the shared
+`/controller` volume. While the instance's PVCs are not yet bootstrapped, the
+Operator also adds the `bootstrap-instance` init container, which runs that
+binary with the PostgreSQL image to prepare the data directory on the PVC:
 
-- **initdb:** Created for the first instance to initialize the PostgreSQL data
-  directory on the PVC.
-- **recovery:** Created when bootstrapping from a backup or volume snapshot,
-  restoring the data directory for point-in-time recovery.
-- **pg_basebackup:** Created when cloning from an external cluster via
-  streaming replication.
-- **join:** Created for subsequent replicas to clone data from the primary
+- **`instance init`:** For the first instance, to initialize the PostgreSQL
+  data directory with `initdb`.
+- **`instance restore`:** For the first instance when bootstrapping from a
+  backup, restoring the data directory for point-in-time recovery.
+- **`instance restoresnapshot`:** When bootstrapping from volume snapshots.
+- **`instance pgbasebackup`:** For the first instance when cloning from an
+  external cluster via streaming replication.
+- **`instance join`:** For subsequent replicas to clone data from the primary
   using `pg_basebackup`.
+
+The `postgres` container, and with it the Instance Manager, starts only after
+this init container completes. Jobs are still used for major version upgrades
+(`pg_upgrade`).
 
 ### 2. Operational Phase: Resource Hierarchy
 
@@ -264,6 +282,31 @@ uploads the new Instance Manager binary to each instance through the `/update`
 endpoint, and the new process adopts the running PostgreSQL server (see
 [In-place updates of the instance manager](../docs/src/installation_upgrade.md#in-place-updates-of-the-instance-manager)).
 
+## Declarative Objects Inside PostgreSQL
+
+The `Cluster` describes the *infrastructure* of a PostgreSQL cluster. A second
+family of CRDs describes objects living *inside* PostgreSQL, which cannot be
+applied through the Kubernetes API alone. CloudNativePG therefore runs a second
+`controller-runtime` manager inside every Instance Manager, whose controllers
+for these CRDs act only on the primary and only for resources referencing its
+own `Cluster`.
+
+| CRD | Reconciled by | Where the work happens |
+| --- | --- | --- |
+| `Cluster`, `Pooler`, `ScheduledBackup` | Operator | Kubernetes API |
+| `Backup` | Operator | Instance Manager of the target instance for object store and plugin backups; Kubernetes API for volume snapshots |
+| `Database`, `Publication`, `Subscription` | Instance Manager | SQL on the primary |
+| `DatabaseRole` | **Both** | Kubernetes API *and* SQL on the primary |
+
+[`DatabaseRole`](../api/v1/databaserole_types.go) is split because managing a
+role needs two capabilities that live in different places. The Operator
+produces the credentials in the control plane, where it owns Secrets and holds
+the client CA: it generates and rotates the password, and issues the TLS client
+certificate. The Instance Manager consumes them in the operand Pod, where the
+database connection is, and runs the `CREATE ROLE` or `ALTER ROLE`. Neither
+calls the other; they hand over through the resource, which gives its status
+two writers with a fixed split of fields between them.
+
 ## Label-Based Networking
 
 Networking is purely label-driven. The Operator manages the
@@ -321,7 +364,8 @@ and only then picks the most advanced replica. The old primary, if still
 running, shuts itself down as soon as it sees that it is no longer the target.
 If it cannot release the `Lease` (crash, node failure), the new primary takes
 it once the lease has stayed unchanged for
-`.spec.primaryLease.leaseDurationSeconds`, as observed by the new primary (see
+`.spec.primaryLease.leaseDurationSeconds`, counted from the `pending` marker
+in a failover or from the target change in a switchover (see
 [Safe primary election](../docs/src/failover.md#safe-primary-election)).
 
 ## Source Code Reference
@@ -335,8 +379,10 @@ the remaining entries are peripheral CRDs for specific feature areas.
 | **Core** | `Cluster` | [`cluster_types.go`](../api/v1/cluster_types.go) | [`cluster_funcs.go`](../api/v1/cluster_funcs.go) |
 | **Core** | Instance Manager | N/A | [`pkg/management/postgres/`](../pkg/management/postgres/) |
 | **Core** | Operator Controller | N/A | [`cluster_controller.go`](../internal/controller/cluster_controller.go) |
+| **Core** | Instance Manager Controllers | N/A | [`internal/management/controller/`](../internal/management/controller/) |
 | **Core** | Instance Manager Probes | N/A | [`pkg/management/postgres/webserver/probes/`](../pkg/management/postgres/webserver/probes/) |
 | **Core** | Primary Lease | N/A | [`internal/cmd/manager/instance/run/lease/`](../internal/cmd/manager/instance/run/lease/) |
+| **High availability** | `FailoverQuorum` | [`failoverquorum_types.go`](../api/v1/failoverquorum_types.go) | [`replicas_quorum.go`](../internal/controller/replicas_quorum.go) |
 | **Image management** | `ClusterImageCatalog` | [`clusterimagecatalog_types.go`](../api/v1/clusterimagecatalog_types.go) | [`clusterimagecatalog_funcs.go`](../api/v1/clusterimagecatalog_funcs.go) |
 | **Image management** | `ImageCatalog` | [`imagecatalog_types.go`](../api/v1/imagecatalog_types.go) | [`imagecatalog_funcs.go`](../api/v1/imagecatalog_funcs.go) |
 | **Backup scheduling** | `Backup` | [`backup_types.go`](../api/v1/backup_types.go) | [`backup_funcs.go`](../api/v1/backup_funcs.go) |
@@ -345,3 +391,4 @@ the remaining entries are peripheral CRDs for specific feature areas.
 | **Database management** | `Database` | [`database_types.go`](../api/v1/database_types.go) | [`database_funcs.go`](../api/v1/database_funcs.go) |
 | **Database management** | `Publication` | [`publication_types.go`](../api/v1/publication_types.go) | [`publication_funcs.go`](../api/v1/publication_funcs.go) |
 | **Database management** | `Subscription` | [`subscription_types.go`](../api/v1/subscription_types.go) | [`subscription_funcs.go`](../api/v1/subscription_funcs.go) |
+| **Role management** | `DatabaseRole` | [`databaserole_types.go`](../api/v1/databaserole_types.go) | [`databaserole_funcs.go`](../api/v1/databaserole_funcs.go) |

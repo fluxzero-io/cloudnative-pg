@@ -156,6 +156,7 @@ var ErrNextLoop = utils.ErrNextLoop
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;create;watch;delete;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;delete;patch;create;watch
+// +kubebuilder:rbac:groups="",resources=pods/resize,verbs=patch
 // +kubebuilder:rbac:groups="",resources=pods/status,verbs=get
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=create;list;get;watch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=create;patch;update;list;watch;get
@@ -602,6 +603,15 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cluster *apiv1.Cluste
 		return *result, nil
 	}
 
+	// No switchover or failover is in progress and none was just triggered
+	// this pass (both cases returned above), so it is safe to contain any
+	// replica confirmed diverged: it is kept fenced on every pass.
+	if err := r.reconcileDivergedReplicaContainment(
+		ctx, cluster, resources.pvcs.Items, resources.instances.Items,
+	); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// Updates all the objects managed by the controller
 	res, err := r.reconcileResources(ctx, cluster, resources, instancesStatus)
 	if err != nil || !res.IsZero() {
@@ -660,20 +670,24 @@ func (r *ClusterReconciler) evaluatePodReadinessGuards(
 
 	contextLogger := log.FromContext(ctx)
 
-	firstInstance := instancesStatus.Items[0]
-	hasHTTPStatus := firstInstance.HasHTTPStatus()
-	isPodReady := firstInstance.IsPodReady
+	// A diverged replica is never elected, so it must not hold the guard back:
+	// it never becomes ready and its containment runs later in the reconciliation
+	if candidates := instancesStatus.ExcludingDiverged(); candidates.Len() > 0 {
+		firstInstance := candidates.Items[0]
+		hasHTTPStatus := firstInstance.HasHTTPStatus()
+		isPodReady := firstInstance.IsPodReady
 
-	if hasHTTPStatus && !isPodReady && !firstInstance.IsFenced {
-		// The readiness probe status from the kubelet has not been refreshed
-		// yet, so we wait rather than electing a primary that Kubernetes will
-		// refuse to route traffic to.
-		contextLogger.Info(
-			"Waiting for the Kubelet to refresh the readiness probe",
-			"instanceName", firstInstance.Pod.Name,
-			"hasHTTPStatus", hasHTTPStatus,
-			"isPodReady", isPodReady)
-		return ctrl.Result{RequeueAfter: 10 * time.Second}
+		if hasHTTPStatus && !isPodReady && !firstInstance.IsFenced {
+			// The readiness probe status from the kubelet has not been refreshed
+			// yet, so we wait rather than electing a primary that Kubernetes will
+			// refuse to route traffic to.
+			contextLogger.Info(
+				"Waiting for the Kubelet to refresh the readiness probe",
+				"instanceName", firstInstance.Pod.Name,
+				"hasHTTPStatus", hasHTTPStatus,
+				"isPodReady", isPodReady)
+			return ctrl.Result{RequeueAfter: 10 * time.Second}
+		}
 	}
 
 	if cluster.Status.CurrentPrimary != "" &&
@@ -890,6 +904,62 @@ func (r *ClusterReconciler) setDefaults(ctx context.Context, cluster *apiv1.Clus
 	return nil
 }
 
+// reconcileFailedJobs surfaces a permanently failed instance-creation Job
+// (bootstrap, recovery or replica creation) as PhaseUnrecoverable: such a Job
+// is counted as "running" until it succeeds, so one that has exhausted its
+// backoff limit would otherwise keep the cluster waiting forever. The cause
+// is in the job logs and has to be investigated: there is no predefined
+// recipe.
+func (r *ClusterReconciler) reconcileFailedJobs(
+	ctx context.Context,
+	cluster *apiv1.Cluster,
+	resources *managedResources,
+) (*ctrl.Result, error) {
+	failedJobs := resources.failedJobNames()
+	if len(failedJobs) == 0 {
+		return nil, nil
+	}
+
+	log.FromContext(ctx).Warning("An instance creation job has failed", "failedJobs", failedJobs)
+
+	reason := fmt.Sprintf("Instance creation failed for the following jobs: %s. "+
+		"Check the job logs to investigate the cause of the failure.",
+		strings.Join(failedJobs, ", "))
+
+	if err := r.RegisterPhase(ctx, cluster, apiv1.PhaseUnrecoverable, reason); err != nil {
+		return &ctrl.Result{}, err
+	}
+	return &ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+}
+
+// reconcileFailedBootstrapPods surfaces a failing bootstrap init container as
+// PhaseUnrecoverable. Unlike a Job, it has no backoff limit of its own:
+// kubelet retries it forever, so a doomed bootstrap would otherwise
+// crash-loop with no signal. This only updates Cluster status, leaving the
+// Pod and its logs untouched and kubelet's retry running, so a transient
+// failure that later succeeds clears the phase again on its own.
+func (r *ClusterReconciler) reconcileFailedBootstrapPods(
+	ctx context.Context,
+	cluster *apiv1.Cluster,
+	resources *managedResources,
+) (*ctrl.Result, error) {
+	failedBootstrapPods := resources.failedBootstrapPodNames()
+	if len(failedBootstrapPods) == 0 {
+		return nil, nil
+	}
+
+	log.FromContext(ctx).Warning("An instance bootstrap has failed", "failedBootstrapPods", failedBootstrapPods)
+
+	reason := fmt.Sprintf("Instance bootstrap failed for the following Pods: %s. "+
+		"Check the bootstrap-instance init container logs to investigate the cause of the failure.",
+		strings.Join(failedBootstrapPods, ", "))
+
+	if err := r.RegisterPhase(ctx, cluster, apiv1.PhaseUnrecoverable, reason); err != nil {
+		return &ctrl.Result{}, err
+	}
+	return &ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+}
+
 // reconcileResources updates all the objects managed by the controller
 func (r *ClusterReconciler) reconcileResources(
 	ctx context.Context, cluster *apiv1.Cluster,
@@ -914,22 +984,16 @@ func (r *ClusterReconciler) reconcileResources(
 		return *result, err
 	}
 
-	// A Job that creates an instance (bootstrap, recovery or replica creation)
-	// is counted as "running" until it succeeds, so a Job that has exhausted its
-	// backoff limit would otherwise keep the cluster waiting forever. Surface the
-	// failure in the phase instead. The cause is in the job logs and has to be
-	// investigated: there is no predefined recipe.
-	if failedJobs := resources.failedJobNames(); len(failedJobs) > 0 {
-		contextLogger.Warning("An instance creation job has failed", "failedJobs", failedJobs)
+	if result, err := r.reconcileFailedJobs(ctx, cluster, resources); err != nil {
+		return ctrl.Result{}, err
+	} else if result != nil {
+		return *result, nil
+	}
 
-		reason := fmt.Sprintf("Instance creation failed for the following jobs: %s. "+
-			"Check the job logs to investigate the cause of the failure.",
-			strings.Join(failedJobs, ", "))
-
-		if err := r.RegisterPhase(ctx, cluster, apiv1.PhaseUnrecoverable, reason); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	if result, err := r.reconcileFailedBootstrapPods(ctx, cluster, resources); err != nil {
+		return ctrl.Result{}, err
+	} else if result != nil {
+		return *result, nil
 	}
 
 	runningJobs := resources.runningJobNames()
@@ -987,7 +1051,7 @@ func (r *ClusterReconciler) reconcileResources(
 				ctx,
 				cluster,
 				apiv1.PhaseWaitingForInstancesToBeActive,
-				"Some instances are not yet active. Please wait.",
+				"Some instances are not yet active. Check the conditions for further details.",
 			); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -1397,8 +1461,9 @@ func (r *ClusterReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manag
 		Watches(
 			&apiv1.DatabaseRole{},
 			handler.EnqueueRequestsFromMapFunc(mapClusterOwnedResourceToCluster),
-			// The cluster only consumes spec.passwordSecret (to maintain the
-			// instance RBAC), so status-only changes are irrelevant here. OR-ed with
+			// The cluster only consumes the name of the role's password Secret (to
+			// maintain the instance RBAC), so status-only changes are irrelevant
+			// here. OR-ed with
 			// isBeingDeletedPredicate so a reconciliation loop can be enqueued
 			// to remove the finalizer from the resource.
 			builder.WithPredicates(predicate.Or(

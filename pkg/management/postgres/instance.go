@@ -119,6 +119,9 @@ type shutdownOptions struct {
 	// Timeout is the maximum number of seconds to wait for the shutdown to complete
 	// Used only if Wait is true. Defaulted by PostgreSQL to 60 seconds.
 	Timeout *int32
+
+	// SkipCheckpoint skips the CHECKPOINT that precedes a non-immediate shutdown
+	SkipCheckpoint bool
 }
 
 // defaultShutdownOptions are the default shutdown options. That is:
@@ -204,6 +207,10 @@ type Instance struct {
 	// logPipesReady becomes satisfied once the log-destination FIFOs are ready.
 	logPipesReady concurrency.MultipleExecuted
 
+	// postmasterPID is the PID of the postmaster the lifecycle manager is
+	// running, or zero when there is none.
+	postmasterPID atomic.Int64
+
 	// canCheckReadiness specifies whether the instance can start being checked for readiness
 	// Is set to true before the instance is run and to false once it exits,
 	// it's used by the readiness probe to know whether it should be short-circuited
@@ -216,6 +223,11 @@ type Instance struct {
 	// fenced entails mightBeUnavailable ( entails as in logical consequence)
 	fenced atomic.Bool
 
+	// immediateShutdownUnresponsive is set when an immediate shutdown ran out
+	// its timeout with PostgreSQL still running. The liveness probe reads it.
+	// It never clears: the Pod has to be killed and recreated.
+	immediateShutdownUnresponsive atomic.Bool
+
 	// slotsReplicatorChan is used to send replication slot configuration to the slot replicator
 	slotsReplicatorChan chan *apiv1.ReplicationSlotsConfiguration
 
@@ -224,9 +236,6 @@ type Instance struct {
 
 	// tablespaceSynchronizerChan is used to send tablespace configuration to the tablespace synchronizer
 	tablespaceSynchronizerChan chan map[string]apiv1.TablespaceConfiguration
-
-	// StatusPortTLS enables TLS on the status port used to communicate with the operator
-	StatusPortTLS bool
 
 	// MetricsPortTLS enables TLS on the port used to publish metrics over HTTP/HTTPS
 	MetricsPortTLS bool
@@ -306,6 +315,18 @@ func (instance *Instance) SetFencing(enabled bool) {
 	if enabled {
 		instance.SetMightBeUnavailable(true)
 	}
+}
+
+// SetPostmasterPID records the PID of the running postmaster, or zero when it
+// has exited.
+func (instance *Instance) SetPostmasterPID(pid int) {
+	instance.postmasterPID.Store(int64(pid))
+}
+
+// GetPostmasterPID returns the PID of the running postmaster, or zero when
+// there is none.
+func (instance *Instance) GetPostmasterPID() int {
+	return int(instance.postmasterPID.Load())
 }
 
 // SetCanCheckReadiness marks whether the instance should be checked for readiness
@@ -464,6 +485,10 @@ const (
 	// skipping straight to an immediate shutdown, with no checkpoint
 	// and no fast-shutdown attempt beforehand
 	shutDownImmediate InstanceCommand = "ShutDownImmediate"
+
+	// shutDownStepDown means the instance has to be shut down as in
+	// TryShuttingDownStepDown
+	shutDownStepDown InstanceCommand = "ShutDownStepDown"
 )
 
 // NewInstance creates a new Instance object setting the defaults
@@ -588,7 +613,8 @@ func (instance *Instance) ShutdownConnections() {
 }
 
 // Shutdown stops a PostgreSQL instance that was previously started with Startup.
-// Before shutting down, it attempts to execute a CHECKPOINT.
+// Before shutting down, it attempts to execute a CHECKPOINT, unless
+// options.SkipCheckpoint is set.
 // The function returns an error if PostgreSQL remains running after the shutdown request.
 func (instance *Instance) Shutdown(ctx context.Context, options shutdownOptions) error {
 	contextLogger := log.FromContext(ctx)
@@ -598,7 +624,9 @@ func (instance *Instance) Shutdown(ctx context.Context, options shutdownOptions)
 		return fmt.Errorf("instance is not running")
 	}
 
-	instance.tryCheckpointBeforeShutdown(ctx, options.Mode)
+	if !options.SkipCheckpoint {
+		instance.tryCheckpointBeforeShutdown(ctx, options.Mode)
+	}
 	instance.ShutdownConnections()
 
 	pgCtlOptions := []string{
@@ -697,28 +725,53 @@ func (instance *Instance) TryShuttingDownSmartFast(ctx context.Context) error {
 // it issues an "immediate" shutdown request and waits for completion.
 // Note: an immediate shutdown may lead to data loss.
 func (instance *Instance) TryShuttingDownFastImmediate(ctx context.Context) error {
+	return instance.tryShuttingDownFastImmediate(ctx, instance.GetClusterOrDefault().GetMaxSwitchoverDelay(), false)
+}
+
+// TryShuttingDownStepDown is TryShuttingDownFastImmediate for a primary that
+// has to stop before a replica can take over its primary lease: the fast
+// attempt gets one lease retry period, which is the room left before the lease
+// monitor forces the stop, and no CHECKPOINT runs first, so that the primary
+// stops accepting writes at once.
+func (instance *Instance) TryShuttingDownStepDown(ctx context.Context) error {
+	if instance.IsImmediateShutdownUnresponsive() {
+		return errors.New("PostgreSQL was already found unresponsive to an immediate shutdown, not retrying")
+	}
+
+	retryPeriod := instance.GetClusterOrDefault().GetPrimaryLeaseRetryPeriod()
+	return instance.tryShuttingDownFastImmediate(ctx, int32(retryPeriod.Seconds()), true)
+}
+
+func (instance *Instance) tryShuttingDownFastImmediate(
+	ctx context.Context,
+	fastTimeout int32,
+	skipCheckpoint bool,
+) error {
 	contextLogger := log.FromContext(ctx)
 
 	contextLogger.Info("Requesting fast shutdown of the PostgreSQL instance")
-	maxSwitchoverDelay := instance.GetClusterOrDefault().GetMaxSwitchoverDelay()
 	err := instance.Shutdown(
 		ctx,
 		shutdownOptions{
-			Mode:    shutdownModeFast,
-			Wait:    true,
-			Timeout: &maxSwitchoverDelay,
+			Mode:           shutdownModeFast,
+			Wait:           true,
+			Timeout:        &fastTimeout,
+			SkipCheckpoint: skipCheckpoint,
 		},
 	)
 	var exitError *exec.ExitError
 	if errors.As(err, &exitError) {
 		contextLogger.Info("Graceful shutdown failed. Issuing immediate shutdown",
 			"exitCode", exitError.ExitCode())
+		immediateShutdownTimeout := instance.GetClusterOrDefault().GetImmediateShutdownTimeout()
 		err = instance.Shutdown(ctx,
 			shutdownOptions{
-				Mode: shutdownModeImmediate,
-				Wait: true,
+				Mode:    shutdownModeImmediate,
+				Wait:    true,
+				Timeout: &immediateShutdownTimeout,
 			},
 		)
+		instance.checkImmediateShutdownUnresponsive(ctx, err)
 	}
 	return err
 }
@@ -732,14 +785,49 @@ func (instance *Instance) TryShuttingDownFastImmediate(ctx context.Context) erro
 func (instance *Instance) TryShuttingDownImmediate(ctx context.Context) error {
 	contextLogger := log.FromContext(ctx)
 
+	// Another attempt would only keep the lifecycle manager from the kubelet's
+	// termination signal for one more timeout.
+	if instance.IsImmediateShutdownUnresponsive() {
+		return errors.New("PostgreSQL was already found unresponsive to an immediate shutdown, not retrying")
+	}
+
 	contextLogger.Info("Requesting immediate shutdown of the PostgreSQL instance")
-	return instance.Shutdown(
+	immediateShutdownTimeout := instance.GetClusterOrDefault().GetImmediateShutdownTimeout()
+	err := instance.Shutdown(
 		ctx,
 		shutdownOptions{
-			Mode: shutdownModeImmediate,
-			Wait: true,
+			Mode:    shutdownModeImmediate,
+			Wait:    true,
+			Timeout: &immediateShutdownTimeout,
 		},
 	)
+	instance.checkImmediateShutdownUnresponsive(ctx, err)
+	return err
+}
+
+// checkImmediateShutdownUnresponsive is called after an immediate-mode Shutdown attempt. If that
+// attempt failed and PostgreSQL is still running, its configured timeout ran out without
+// PostgreSQL honoring the shutdown request (e.g. a backend or the postmaster stuck in an
+// uninterruptible state, or stopped via SIGSTOP): mark the instance as unresponsive so the
+// liveness probe can report it. If shutdownErr is nil, or the instance is no longer running,
+// this was a slow-but-successful stop (or an unrelated failure), not the condition we track.
+func (instance *Instance) checkImmediateShutdownUnresponsive(ctx context.Context, shutdownErr error) {
+	if shutdownErr == nil {
+		return
+	}
+	if instance.isStatusRunning() {
+		log.FromContext(ctx).Error(shutdownErr,
+			"PostgreSQL did not honor the immediate shutdown request within its timeout, "+
+				"marking the instance as unresponsive")
+		instance.immediateShutdownUnresponsive.Store(true)
+	}
+}
+
+// IsImmediateShutdownUnresponsive reports whether PostgreSQL failed to stop within its configured
+// timeout after an immediate shutdown request. It never clears once set: the appropriate recovery
+// at that point is for the Pod to be killed and recreated, not for the instance manager to retry.
+func (instance *Instance) IsImmediateShutdownUnresponsive() bool {
+	return instance.immediateShutdownUnresponsive.Load()
 }
 
 // isStatusRunning reports whether PostgreSQL is running: pg_ctl status must
@@ -876,8 +964,15 @@ func (instance *Instance) WithActiveInstance(inner func() error) error {
 	// back to creating regular files, and their log output is silently lost.
 	ctx, ctxCancel := context.WithCancel(context.Background())
 
+	// Each pipe logs its exit as Start returns, which the exited condition
+	// doesn't wait for. Wait for Start too, so that the record is written
+	// before the caller stops the log export
+	var pipes sync.WaitGroup
+	pipes.Add(3)
+
 	csvPipe := logpipe.NewLogPipe()
 	go func() {
+		defer pipes.Done()
 		if err := csvPipe.Start(ctx); err != nil {
 			log.Info("csv log pipe encountered an error", "err", err)
 		}
@@ -888,6 +983,7 @@ func (instance *Instance) WithActiveInstance(inner func() error) error {
 		logpipe.LoggingCollectorRecordName,
 	)
 	go func() {
+		defer pipes.Done()
 		if err := rawPipe.Start(ctx); err != nil {
 			log.Info("raw log pipe encountered an error", "err", err)
 		}
@@ -897,6 +993,7 @@ func (instance *Instance) WithActiveInstance(inner func() error) error {
 		filepath.Join(postgres.LogPath, postgres.LogFileName+".json"),
 	)
 	go func() {
+		defer pipes.Done()
 		if err := jsonPipe.Start(ctx); err != nil {
 			log.Info("json log pipe encountered an error", "err", err)
 		}
@@ -904,6 +1001,7 @@ func (instance *Instance) WithActiveInstance(inner func() error) error {
 
 	defer func() {
 		ctxCancel()
+		pipes.Wait()
 		csvPipe.GetExitedCondition().Wait()
 		rawPipe.GetExitedCondition().Wait()
 		jsonPipe.GetExitedCondition().Wait()
@@ -1567,6 +1665,18 @@ func (instance *Instance) TryRequestImmediateShutdown() bool {
 	}
 }
 
+// TryRequestStepDownShutdown asks the lifecycle manager to run
+// TryShuttingDownStepDown, without blocking, with the same drop-on-busy
+// semantics as TryRequestImmediateShutdown.
+func (instance *Instance) TryRequestStepDownShutdown() bool {
+	select {
+	case instance.instanceCommandChan <- shutDownStepDown:
+		return true
+	default:
+		return false
+	}
+}
+
 // RequestAndWaitRestartSmartFast requests the lifecycle manager to
 // restart the postmaster, and wait for the postmaster to be restarted
 func (instance *Instance) RequestAndWaitRestartSmartFast(ctx context.Context, timeout time.Duration) error {
@@ -1734,6 +1844,11 @@ func (instance *Instance) HandleInstanceCommandRequests(
 	case shutDownImmediate:
 		if err := instance.TryShuttingDownImmediate(ctx); err != nil {
 			contextLogger.Error(err, "error shutting down instance, proceeding")
+		}
+		return false, nil
+	case shutDownStepDown:
+		if err := instance.TryShuttingDownStepDown(ctx); err != nil {
+			contextLogger.Error(err, "error shutting down instance for the primary step-down, proceeding")
 		}
 		return false, nil
 	default:

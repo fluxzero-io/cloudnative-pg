@@ -22,7 +22,7 @@ package specs
 import (
 	"slices"
 
-	batchv1 "k8s.io/api/batch/v1"
+	"github.com/kballard/go-shellquote"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -33,114 +33,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
-
-var _ = Describe("Barman endpoint CA", func() {
-	It("is not added to job specs if backup is not defined", func() {
-		cluster := apiv1.Cluster{
-			Spec: apiv1.ClusterSpec{
-				Bootstrap: &apiv1.BootstrapConfiguration{
-					Recovery: &apiv1.BootstrapRecovery{},
-				},
-			},
-		}
-
-		job := batchv1.Job{
-			Spec: batchv1.JobSpec{
-				Template: corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{
-						Containers: []corev1.Container{{}},
-						Volumes: []corev1.Volume{
-							{
-								VolumeSource: corev1.VolumeSource{
-									Secret: &corev1.SecretVolumeSource{
-										Items: []corev1.KeyToPath{
-											{},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		}
-		addBarmanEndpointCAToJobFromCluster(cluster, nil, &job)
-		Expect(job.Spec.Template.Spec.Volumes[0].VolumeSource.Secret.Items[0].Key).To(BeEmpty())
-	})
-
-	It("is properly added to job specs", func() {
-		cluster := apiv1.Cluster{
-			Spec: apiv1.ClusterSpec{
-				Bootstrap: &apiv1.BootstrapConfiguration{
-					Recovery: &apiv1.BootstrapRecovery{
-						Backup: &apiv1.BackupSource{
-							LocalObjectReference: apiv1.LocalObjectReference{},
-							EndpointCA: &apiv1.SecretKeySelector{
-								LocalObjectReference: apiv1.LocalObjectReference{
-									Name: "test_name_endpoint",
-								},
-								Key: "test_key_endpoint",
-							},
-						},
-					},
-				},
-			},
-		}
-
-		job := batchv1.Job{
-			Spec: batchv1.JobSpec{
-				Template: corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{
-						Containers: []corev1.Container{
-							{},
-						},
-					},
-				},
-			},
-		}
-		addBarmanEndpointCAToJobFromCluster(cluster, nil, &job)
-		Expect(job.Spec.Template.Spec.Volumes[0].VolumeSource.Secret.Items[0].Key).To(
-			BeEquivalentTo("test_key_endpoint"))
-	})
-
-	It("is properly added to job specs when specified in the backup", func() {
-		cluster := apiv1.Cluster{
-			Spec: apiv1.ClusterSpec{
-				Bootstrap: &apiv1.BootstrapConfiguration{
-					Recovery: &apiv1.BootstrapRecovery{
-						Backup: &apiv1.BackupSource{
-							LocalObjectReference: apiv1.LocalObjectReference{Name: "test"},
-						},
-					},
-				},
-			},
-		}
-
-		backup := apiv1.Backup{ObjectMeta: metav1.ObjectMeta{Name: "test"}, Status: apiv1.BackupStatus{
-			EndpointCA: &apiv1.SecretKeySelector{
-				LocalObjectReference: apiv1.LocalObjectReference{
-					Name: "test_name_endpoint",
-				},
-				Key: "test_key_endpoint",
-			},
-		}}
-
-		job := batchv1.Job{
-			Spec: batchv1.JobSpec{
-				Template: corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{
-						Containers: []corev1.Container{
-							{},
-						},
-					},
-				},
-			},
-		}
-		addBarmanEndpointCAToJobFromCluster(cluster, &backup, &job)
-		Expect(job.Spec.Template.Spec.Volumes[0].VolumeSource.Secret.Items[0].Key).To(
-			BeEquivalentTo("test_key_endpoint"))
-	})
-})
 
 var _ = Describe("Job created via InitDB", func() {
 	It("contain cluster post-init SQL instructions", func() {
@@ -165,13 +57,36 @@ var _ = Describe("Job created via InitDB", func() {
 				},
 			},
 		}
-		job := CreatePrimaryJobViaInitdb(cluster, 0)
-		Expect(job.Spec.Template.Spec.Containers[0].Command).Should(ContainElement("testPostInitSql"))
-		Expect(job.Spec.Template.Spec.Containers[0].Command).Should(ContainElement("testPostInitTemplateSql"))
-		Expect(job.Spec.Template.Spec.Containers[0].Command).Should(ContainElement("testPostInitApplicationSql"))
-		Expect(job.Spec.Template.Spec.Containers[0].Command).Should(ContainElement(
+		cmd := BuildPrimaryBootstrapCommandViaInitdb(cluster)
+		Expect(cmd.Command).Should(ContainElement("testPostInitSql"))
+		Expect(cmd.Command).Should(ContainElement("testPostInitTemplateSql"))
+		Expect(cmd.Command).Should(ContainElement("testPostInitApplicationSql"))
+		Expect(cmd.Command).Should(ContainElement(
 			postInitApplicationSQLRefsFolder.toString()))
 	})
+
+	DescribeTable("passes the flag that keeps PUBLIC connect on postgres only when requested",
+		func(allow bool) {
+			cluster := apiv1.Cluster{
+				Spec: apiv1.ClusterSpec{
+					Bootstrap: &apiv1.BootstrapConfiguration{
+						InitDB: &apiv1.BootstrapInitDB{
+							AllowPublicConnectToPostgres: allow,
+						},
+					},
+				},
+			}
+			cmd := BuildPrimaryBootstrapCommandViaInitdb(cluster)
+
+			if allow {
+				Expect(cmd.Command).Should(ContainElement("--allow-public-connect-postgres"))
+			} else {
+				Expect(cmd.Command).ShouldNot(ContainElement("--allow-public-connect-postgres"))
+			}
+		},
+		Entry("is set", true),
+		Entry("is not set", false),
+	)
 
 	It("contains icu configuration", func() {
 		cluster := apiv1.Cluster{
@@ -186,9 +101,9 @@ var _ = Describe("Job created via InitDB", func() {
 				},
 			},
 		}
-		job := CreatePrimaryJobViaInitdb(cluster, 0)
+		cmd := BuildPrimaryBootstrapCommandViaInitdb(cluster)
 
-		jobCommand := job.Spec.Template.Spec.Containers[0].Command
+		jobCommand := cmd.Command
 		Expect(jobCommand).Should(ContainElement("--initdb-flags"))
 		initdbFlags := jobCommand[slices.Index(jobCommand, "--initdb-flags")+1]
 		Expect(initdbFlags).Should(ContainSubstring("--encoding=UTF-8"))
@@ -208,8 +123,8 @@ var _ = Describe("Job created via InitDB", func() {
 					},
 				},
 			}
-			cmd := CreatePrimaryJobViaInitdb(cluster, 1)
-			jobCommand := cmd.Spec.Template.Spec.Containers[0].Command
+			cmd := BuildPrimaryBootstrapCommandViaInitdb(cluster)
+			jobCommand := cmd.Command
 			initdbFlags := jobCommand[slices.Index(jobCommand, "--initdb-flags")+1]
 			Expect(initdbFlags).ShouldNot(ContainSubstring("--data-checksums"))
 		},
@@ -228,8 +143,8 @@ var _ = Describe("Job created via InitDB", func() {
 				},
 			},
 		}
-		cmd := CreatePrimaryJobViaInitdb(cluster, 1)
-		jobCommand := cmd.Spec.Template.Spec.Containers[0].Command
+		cmd := BuildPrimaryBootstrapCommandViaInitdb(cluster)
+		jobCommand := cmd.Command
 		initdbFlags := jobCommand[slices.Index(jobCommand, "--initdb-flags")+1]
 		Expect(initdbFlags).ShouldNot(ContainSubstring("--data-checksums"))
 	})
@@ -245,8 +160,8 @@ var _ = Describe("Job created via InitDB", func() {
 				},
 			},
 		}
-		cmd := CreatePrimaryJobViaInitdb(cluster, 1)
-		jobCommand := cmd.Spec.Template.Spec.Containers[0].Command
+		cmd := BuildPrimaryBootstrapCommandViaInitdb(cluster)
+		jobCommand := cmd.Command
 		initdbFlags := jobCommand[slices.Index(jobCommand, "--initdb-flags")+1]
 		Expect(initdbFlags).Should(ContainSubstring("--no-data-checksums"))
 	})
@@ -262,8 +177,8 @@ var _ = Describe("Job created via InitDB", func() {
 				},
 			},
 		}
-		cmd := CreatePrimaryJobViaInitdb(cluster, 1)
-		jobCommand := cmd.Spec.Template.Spec.Containers[0].Command
+		cmd := BuildPrimaryBootstrapCommandViaInitdb(cluster)
+		jobCommand := cmd.Command
 		initdbFlags := jobCommand[slices.Index(jobCommand, "--initdb-flags")+1]
 		Expect(initdbFlags).Should(ContainSubstring("--data-checksums"))
 		Expect(initdbFlags).ShouldNot(ContainSubstring("--no-data-checksums"))
@@ -281,8 +196,8 @@ var _ = Describe("Job created via InitDB", func() {
 					},
 				},
 			}
-			cmd := CreatePrimaryJobViaInitdb(cluster, 1)
-			jobCommand := cmd.Spec.Template.Spec.Containers[0].Command
+			cmd := BuildPrimaryBootstrapCommandViaInitdb(cluster)
+			jobCommand := cmd.Command
 			initdbFlags := jobCommand[slices.Index(jobCommand, "--initdb-flags")+1]
 			Expect(initdbFlags).ShouldNot(ContainSubstring("--no-data-checksums"))
 			Expect(initdbFlags).ShouldNot(ContainSubstring("--data-checksums"))
@@ -314,7 +229,8 @@ var _ = Describe("Job created via InitDB", func() {
 				},
 			},
 		}
-		job := CreatePrimaryJobViaInitdb(cluster, 0)
+		cmd := BuildPrimaryBootstrapCommandViaInitdb(cluster)
+		job := CreatePrimaryJob(cluster, 0, cmd.Role, cmd.Command, getExtensions(&cluster))
 		Expect(job.Labels).To(BeEquivalentTo(map[string]string{
 			utils.ClusterLabelName:                cluster.Name,
 			utils.JobRoleLabelName:                "initdb",
@@ -338,6 +254,117 @@ var _ = Describe("Job created via InitDB", func() {
 	})
 })
 
+var _ = Describe("Job created via pg_basebackup", func() {
+	It("passes the additional arguments to the pgbasebackup command", func() {
+		args := []string{"--max-rate=50M", "--label", "my 'quoted' label"}
+		cluster := apiv1.Cluster{
+			Spec: apiv1.ClusterSpec{
+				Bootstrap: &apiv1.BootstrapConfiguration{
+					PgBaseBackup: &apiv1.BootstrapPgBaseBackup{
+						Source:         "source",
+						AdditionalArgs: args,
+					},
+				},
+			},
+		}
+		jobCommand := BuildPrimaryBootstrapCommandViaPgBaseBackup(cluster).Command
+		Expect(jobCommand).Should(ContainElement("--pgbasebackup-additional-args"))
+		parsedArgs, err := shellquote.Split(
+			jobCommand[slices.Index(jobCommand, "--pgbasebackup-additional-args")+1])
+		Expect(err).ToNot(HaveOccurred())
+		Expect(parsedArgs).To(Equal(args))
+	})
+
+	It("passes the tablespace mappings before the additional arguments", func() {
+		cluster := apiv1.Cluster{
+			Spec: apiv1.ClusterSpec{
+				Bootstrap: &apiv1.BootstrapConfiguration{
+					PgBaseBackup: &apiv1.BootstrapPgBaseBackup{
+						Source: "origin",
+						TablespaceMapping: []apiv1.TablespaceMappingEntry{
+							{Name: "fast", SourceLocation: "/data/pg/fast"},
+							{Name: "archive", SourceLocation: "/data/pg/my archive"},
+						},
+						AdditionalArgs: []string{"--max-rate=50M"},
+					},
+				},
+			},
+		}
+
+		command := BuildPrimaryBootstrapCommandViaPgBaseBackup(cluster).Command
+		Expect(command).To(ContainElement("--pgbasebackup-additional-args"))
+		parsedArgs, err := shellquote.Split(
+			command[slices.Index(command, "--pgbasebackup-additional-args")+1])
+		Expect(err).ToNot(HaveOccurred())
+		Expect(parsedArgs).To(Equal([]string{
+			"--tablespace-mapping=/data/pg/fast=/var/lib/postgresql/tablespaces/fast/data",
+			"--tablespace-mapping=/data/pg/my archive=/var/lib/postgresql/tablespaces/archive/data",
+			"--max-rate=50M",
+		}))
+	})
+
+	It("doesn't pass the tablespace mapping when joining a replica", func() {
+		cluster := apiv1.Cluster{
+			Spec: apiv1.ClusterSpec{
+				Bootstrap: &apiv1.BootstrapConfiguration{
+					PgBaseBackup: &apiv1.BootstrapPgBaseBackup{
+						Source: "origin",
+						TablespaceMapping: []apiv1.TablespaceMappingEntry{
+							{Name: "fast", SourceLocation: "/data/pg/fast"},
+						},
+					},
+				},
+			},
+		}
+
+		command := BuildReplicaBootstrapCommandViaJoin(cluster).Command
+		for _, arg := range command {
+			Expect(arg).ToNot(ContainSubstring("--tablespace-mapping"))
+		}
+	})
+})
+
+var _ = Describe("Job service account token", func() {
+	const tokenMountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+	cluster := apiv1.Cluster{
+		Spec: apiv1.ClusterSpec{
+			Bootstrap: &apiv1.BootstrapConfiguration{
+				InitDB: &apiv1.BootstrapInitDB{},
+			},
+		},
+	}
+
+	It("always disables the automount and projects the token for non-bootstrap containers", func() {
+		cmd := BuildPrimaryBootstrapCommandViaInitdb(cluster)
+		job := CreatePrimaryJob(cluster, 0, cmd.Role, cmd.Command, getExtensions(&cluster))
+		podSpec := job.Spec.Template.Spec
+		Expect(podSpec.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
+		Expect(podSpec.Volumes).To(ContainElement(HaveField("Name", kubeAPIAccessVolumeName)))
+
+		// The bootstrap init container only copies the manager binary and does
+		// not need Kubernetes API access.
+		Expect(podSpec.InitContainers).To(HaveLen(1))
+		bootstrapContainer := podSpec.InitContainers[0]
+		Expect(bootstrapContainer.Name).To(Equal(BootstrapControllerContainerName))
+		Expect(bootstrapContainer.VolumeMounts).NotTo(ContainElement(corev1.VolumeMount{
+			Name:      kubeAPIAccessVolumeName,
+			MountPath: tokenMountPath,
+			ReadOnly:  true,
+		}), "bootstrap container should not mount the projected token")
+
+		// All other containers need to reach the Kubernetes API.
+		Expect(podSpec.Containers).ToNot(BeEmpty())
+		for _, container := range podSpec.Containers {
+			Expect(container.VolumeMounts).To(ContainElement(corev1.VolumeMount{
+				Name:      kubeAPIAccessVolumeName,
+				MountPath: tokenMountPath,
+				ReadOnly:  true,
+			}), "container %s should mount the projected token", container.Name)
+		}
+	})
+})
+
 var _ = Describe("Command restoring a volume snapshot", func() {
 	snapshot := &metav1.ObjectMeta{
 		Annotations: map[string]string{
@@ -346,35 +373,30 @@ var _ = Describe("Command restoring a volume snapshot", func() {
 		},
 	}
 	cluster := apiv1.Cluster{
-		Spec: apiv1.ClusterSpec{
-			WalStorage: &apiv1.StorageConfiguration{Size: "1Gi"},
-			Bootstrap:  &apiv1.BootstrapConfiguration{Recovery: &apiv1.BootstrapRecovery{}},
-		},
-	}
-	command := func(job *batchv1.Job) []string {
-		return job.Spec.Template.Spec.Containers[0].Command
+		Spec: apiv1.ClusterSpec{WalStorage: &apiv1.StorageConfiguration{Size: "1Gi"}},
 	}
 
 	It("passes the backup label and the tablespace map to a replica as it does to a primary", func() {
-		primary := command(CreatePrimaryJobViaRestoreSnapshot(cluster, 1, snapshot, nil))
-		replica := command(RestoreReplicaInstance(cluster, 2, snapshot))
+		primary := BuildPrimaryBootstrapCommandViaRestoreSnapshot(cluster, snapshot)
+		replica := BuildReplicaBootstrapCommandViaRestoreSnapshot(cluster, snapshot)
 
-		Expect(primary).To(ContainElements(
+		Expect(primary.Command).To(ContainElements(
 			"--backuplabel=YmFja3VwX2xhYmVs", "--tablespacemap=dGFibGVzcGFjZV9tYXA=", "--pg-wal"))
-		Expect(primary).ToNot(ContainElement("--immediate"))
-		Expect(slices.DeleteFunc(slices.Clone(replica), func(arg string) bool {
+		Expect(primary.Command).ToNot(ContainElement("--immediate"))
+		Expect(slices.DeleteFunc(slices.Clone(replica.Command), func(arg string) bool {
 			return arg == "--immediate"
-		})).To(Equal(primary))
-		Expect(replica).To(ContainElement("--immediate"))
+		})).To(Equal(primary.Command))
+		Expect(replica.Command).To(ContainElement("--immediate"))
 	})
 
 	It("passes neither when the snapshot has none", func() {
-		replica := command(RestoreReplicaInstance(cluster, 2, &metav1.ObjectMeta{}))
-		Expect(replica).ToNot(ContainElement(HavePrefix("--backuplabel")))
-		Expect(replica).ToNot(ContainElement(HavePrefix("--tablespacemap")))
+		replica := BuildReplicaBootstrapCommandViaRestoreSnapshot(cluster, &metav1.ObjectMeta{})
+		Expect(replica.Command).ToNot(ContainElement(HavePrefix("--backuplabel")))
+		Expect(replica.Command).ToNot(ContainElement(HavePrefix("--tablespacemap")))
 	})
 
 	It("tolerates a missing snapshot", func() {
-		Expect(command(RestoreReplicaInstance(cluster, 2, nil))).To(ContainElement("--immediate"))
+		replica := BuildReplicaBootstrapCommandViaRestoreSnapshot(cluster, nil)
+		Expect(replica.Command).To(ContainElement("--immediate"))
 	})
 })
