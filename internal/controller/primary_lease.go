@@ -27,11 +27,13 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	apiv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
+	"github.com/cloudnative-pg/cloudnative-pg/pkg/utils"
 )
 
 // primaryLeasePredicate enqueues the parent Cluster only when the owned Lease
@@ -77,7 +79,7 @@ func (r *ClusterReconciler) reconcilePrimaryLease(ctx context.Context, cluster *
 	}
 	switch classifyLeaseAdoption(existing, cluster) {
 	case adoptAlreadyOurs:
-		return nil
+		return r.removeStaleLeasePosition(ctx, client.ObjectKeyFromObject(existing))
 	case adoptRefuseForeign:
 		owner := metav1.GetControllerOf(existing)
 		err := fmt.Errorf("primary lease %s/%s is controlled by %s %q, refusing to adopt",
@@ -92,6 +94,32 @@ func (r *ClusterReconciler) reconcilePrimaryLease(ctx context.Context, cluster *
 		contextLogger.Info("Adopted orphan primary lease", "leaseName", existing.Name)
 	}
 	return nil
+}
+
+// leasePositionAnnotationName is the annotation in which a CloudNativePG 1.31
+// primary publishes its WAL position. This version never updates it.
+const leasePositionAnnotationName = utils.MetadataNamespace + "/position"
+
+// removeStaleLeasePosition drops the position left behind by a CloudNativePG
+// 1.31 primary after a rollback. A failover on this version moves the cluster
+// to a later timeline without updating the annotation. After upgrading again, a
+// 1.31 replica would compare itself to that old position and refuse to promote.
+func (r *ClusterReconciler) removeStaleLeasePosition(ctx context.Context, key client.ObjectKey) error {
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		lease := &coordinationv1.Lease{}
+		if err := r.Get(ctx, key, lease); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if _, found := lease.Annotations[leasePositionAnnotationName]; !found {
+			return nil
+		}
+		delete(lease.Annotations, leasePositionAnnotationName)
+		if err := r.Update(ctx, lease); err != nil {
+			return err
+		}
+		log.FromContext(ctx).Info("Removed the primary position left by a newer operator", "leaseName", lease.Name)
+		return nil
+	})
 }
 
 // leaseAdoption is the decision made about an existing Lease named after the

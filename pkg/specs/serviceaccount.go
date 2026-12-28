@@ -33,6 +33,13 @@ import (
 
 // UpdateServiceAccount sets the needed values in the ServiceAccount that will be used in every Pod
 func UpdateServiceAccount(imagePullSecretsNames []string, serviceAccount *corev1.ServiceAccount) error {
+	// CloudNativePG 1.31 disables the automatic mount of the token, because it
+	// projects the token explicitly. This version relies on the automatic mount,
+	// so it must be restored when rolling back from 1.31.
+	if isTokenAutomountDisabled(serviceAccount) {
+		serviceAccount.AutomountServiceAccountToken = nil
+	}
+
 	if serviceAccount.ImagePullSecrets == nil {
 		serviceAccount.ImagePullSecrets = []corev1.LocalObjectReference{}
 	}
@@ -65,6 +72,10 @@ func UpdateServiceAccount(imagePullSecretsNames []string, serviceAccount *corev1
 	return nil
 }
 
+func isTokenAutomountDisabled(serviceAccount *corev1.ServiceAccount) bool {
+	return serviceAccount.AutomountServiceAccountToken != nil && !*serviceAccount.AutomountServiceAccountToken
+}
+
 // CreateManagedSecretsAnnotationValue creates the value of the annotations that stores
 // the names of the secrets managed by the operator inside a ServiceAccount
 func CreateManagedSecretsAnnotationValue(imagePullSecretsNames []string) (string, error) {
@@ -86,6 +97,11 @@ func IsServiceAccountAligned(
 	updatedMetadata metav1.ObjectMeta,
 ) bool {
 	contextLogger := log.FromContext(ctx)
+
+	if isTokenAutomountDisabled(sa) {
+		return false
+	}
+
 	// This is an old version of the ServiceAccount, that need to be refreshed to
 	// store the annotation value
 	if sa.Annotations == nil {

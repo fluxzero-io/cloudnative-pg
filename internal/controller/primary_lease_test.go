@@ -138,6 +138,29 @@ var _ = Describe("reconcilePrimaryLease", func() {
 		Expect(metav1.IsControlledBy(after, cluster)).To(BeTrue())
 	})
 
+	It("removes the position left by a newer operator and keeps the holder", func(ctx context.Context) {
+		cluster := newCluster()
+		existing := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      clusterName,
+				Namespace: namespace,
+				Annotations: map[string]string{
+					"cnpg.io/position": `{"lsn":"0/B000000","timeline":2,"state":"shut down","pod":"test-cluster-2"}`,
+					"other":            "kept",
+				},
+			},
+			Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("test-cluster-1")},
+		}
+		cluster.SetInheritedDataAndOwnership(&existing.ObjectMeta)
+		r := newReconciler(cluster, existing)
+
+		Expect(r.reconcilePrimaryLease(ctx, cluster)).To(Succeed())
+		after := getLease(ctx, r)
+		Expect(after.Annotations).ToNot(HaveKey("cnpg.io/position"))
+		Expect(after.Annotations).To(HaveKeyWithValue("other", "kept"))
+		Expect(after.Spec.HolderIdentity).To(HaveValue(Equal("test-cluster-1")))
+	})
+
 	It("adopts a lease with no controllerRef", func(ctx context.Context) {
 		cluster := newCluster()
 		orphan := &coordinationv1.Lease{

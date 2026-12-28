@@ -22,6 +22,7 @@ package specs
 import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	"github.com/cloudnative-pg/cloudnative-pg/pkg/utils"
 
@@ -44,6 +45,19 @@ var _ = Describe("Service accounts", func() {
 		err := UpdateServiceAccount([]string{"one", "two"}, sa)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(sa.Annotations[utils.OperatorManagedSecretsAnnotationName]).To(Equal(`["one","two"]`))
+	})
+
+	It("restores the token automount that a newer operator disabled", func(ctx SpecContext) {
+		sa := &corev1.ServiceAccount{}
+		Expect(UpdateServiceAccount([]string{"one"}, sa)).To(Succeed())
+		Expect(IsServiceAccountAligned(ctx, sa, []string{"one"}, emptyMeta)).To(BeTrue())
+
+		sa.AutomountServiceAccountToken = ptr.To(false)
+		Expect(IsServiceAccountAligned(ctx, sa, []string{"one"}, emptyMeta)).To(BeFalse())
+
+		Expect(UpdateServiceAccount([]string{"one"}, sa)).To(Succeed())
+		Expect(sa.AutomountServiceAccountToken).To(BeNil())
+		Expect(IsServiceAccountAligned(ctx, sa, []string{"one"}, emptyMeta)).To(BeTrue())
 	})
 
 	When("the pull secrets are changed", func() {
