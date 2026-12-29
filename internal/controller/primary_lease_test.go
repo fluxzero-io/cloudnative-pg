@@ -33,6 +33,7 @@ import (
 
 	apiv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	k8scheme "github.com/cloudnative-pg/cloudnative-pg/internal/scheme"
+	"github.com/cloudnative-pg/cloudnative-pg/pkg/utils"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -136,6 +137,26 @@ var _ = Describe("reconcilePrimaryLease", func() {
 		after := getLease(ctx, r)
 		Expect(after.ResourceVersion).To(Equal(before.ResourceVersion))
 		Expect(metav1.IsControlledBy(after, cluster)).To(BeTrue())
+	})
+
+	// Our 1.30 rollback release removes this annotation on purpose. That change
+	// merges into this branch without a conflict, but here the position is live:
+	// without it, a replica that lags behind the old primary can be promoted.
+	It("keeps the published primary position on a lease it already owns", func(ctx context.Context) {
+		const position = `{"lsn":"0/B000000","timeline":2,"state":"shut down","pod":"test-cluster-2"}`
+		cluster := newCluster()
+		existing := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        clusterName,
+				Namespace:   namespace,
+				Annotations: map[string]string{utils.LeasePositionAnnotationName: position},
+			},
+		}
+		cluster.SetInheritedDataAndOwnership(&existing.ObjectMeta)
+		r := newReconciler(cluster, existing)
+
+		Expect(r.reconcilePrimaryLease(ctx, cluster)).To(Succeed())
+		Expect(getLease(ctx, r).Annotations).To(HaveKeyWithValue(utils.LeasePositionAnnotationName, position))
 	})
 
 	It("adopts a lease with no controllerRef", func(ctx context.Context) {
