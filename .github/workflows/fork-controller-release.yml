@@ -36,8 +36,15 @@ defaults:
     shell: bash
 
 jobs:
+  tests:
+    name: Release tests
+    permissions:
+      contents: read
+    uses: ./.github/workflows/controller-tests.yml
+
   release:
     name: Build and publish controller
+    needs: tests
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -108,7 +115,7 @@ jobs:
             echo "upstream_short=${upstream_short}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Better release checks
+      - name: Check generated files
         run: |
           make generate manifests
           if ! git diff --exit-code; then
@@ -118,8 +125,6 @@ jobs:
           fi
 
           git diff --check
-          go test ./api/v1 ./pkg/reconciler/persistentvolumeclaim ./internal/webhook/v1 ./internal/controller
-          go -C tests test ./e2e -run '^$'
 
       - name: Run GoReleaser for manager binaries
         uses: goreleaser/goreleaser-action@5daf1e915a5f0af01ddbcd89a43b8061ff4f1a89 # v7
