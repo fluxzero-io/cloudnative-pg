@@ -153,7 +153,8 @@ var _ = Describe("Verify storage", Label(tests.LabelStorage), func() {
 			namespace, err = env.CreateUniqueTestNamespace(env.Ctx, env.Client, namespacePrefix)
 			Expect(err).ToNot(HaveOccurred())
 			offlineResizeStorageClass := fmt.Sprintf("%s-%s", offlineResizeDefaultStorageClass, namespace)
-			GinkgoT().Setenv("E2E_OFFLINE_RESIZE_STORAGE_CLASS", offlineResizeStorageClass)
+			config.SetTemplateVariable("E2E_OFFLINE_RESIZE_STORAGE_CLASS", offlineResizeStorageClass)
+			DeferCleanup(config.UnsetTemplateVariable, "E2E_OFFLINE_RESIZE_STORAGE_CLASS")
 
 			prepareOfflineResizeStorage(
 				namespace,
@@ -203,7 +204,8 @@ var _ = Describe("Verify storage", Label(tests.LabelStorage), func() {
 			namespace, err = env.CreateUniqueTestNamespace(env.Ctx, env.Client, namespacePrefix)
 			Expect(err).ToNot(HaveOccurred())
 			offlineResizeStorageClass := fmt.Sprintf("%s-%s", offlineResizeDefaultStorageClass, namespace)
-			GinkgoT().Setenv("E2E_OFFLINE_RESIZE_STORAGE_CLASS", offlineResizeStorageClass)
+			config.SetTemplateVariable("E2E_OFFLINE_RESIZE_STORAGE_CLASS", offlineResizeStorageClass)
+			DeferCleanup(config.UnsetTemplateVariable, "E2E_OFFLINE_RESIZE_STORAGE_CLASS")
 
 			prepareOfflineResizeStorage(
 				namespace,

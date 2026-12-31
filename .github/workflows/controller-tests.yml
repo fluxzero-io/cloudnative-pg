@@ -3,6 +3,8 @@ name: Controller tests
 on:
   pull_request:
     branches: [main]
+  # Also called by fork-controller-release, so nothing is published without these tests.
+  workflow_call:
 
 permissions:
   contents: read
@@ -19,5 +21,44 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: go.mod
-      - name: Test controller and storage reconciliation
-        run: go test -count=1 -v ./api/v1 ./internal/webhook/v1 ./internal/controller ./pkg/reconciler/persistentvolumeclaim
+      - name: Run unit tests
+        # The kubectl plugin needs a local API server and is not part of the controller image.
+        run: |
+          set -o pipefail
+          go list ./api/... ./cmd/... ./internal/... ./pkg/... \
+            | grep -v '/internal/cmd/plugin$' \
+            | xargs go test -count=1
+      - name: Compile end-to-end tests
+        run: go -C tests test ./e2e -run '^$'
+
+  offline-resize:
+    name: Offline resize on kind
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+      - name: Install kind
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+          version: v0.33.0
+      - name: Build the controller and run the offline resize tests
+        env:
+          BUILD_IMAGE: "true"
+          FEATURE_TYPE: offline-resize
+          # The default depth skips these tests.
+          TEST_DEPTH: "4"
+          TEST_UPGRADE_TO_V1: "false"
+        run: make e2e-test-kind
+      - name: Verify that the offline resize tests ran
+        # The suite also succeeds when no test matches the feature type or depth.
+        run: |
+          jq -e '[.[].SpecReports[]
+            | select(.LeafNodeType == "It" and .State == "passed")
+            | select(.ContainerHierarchyLabels + [.LeafNodeLabels] | flatten | index("offline-resize"))
+          ] | length >= 2' tests/e2e/out/report.json
