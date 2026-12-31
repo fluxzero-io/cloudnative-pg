@@ -1,1 +1,10 @@
-disabled: true
+# Upstream manages regular dependency updates. Security fixes require review.
+version: 1
+defaults:
+  auto-merge: false
+  ecosystems:
+    - package-ecosystem: gomod
+      security-only: true
+      files:
+        omit-default-includes: true
+        includes: [go.mod, tests/go.mod]
